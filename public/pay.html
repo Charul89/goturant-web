@@ -1,0 +1,118 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>GoTurant Secure Payment</title>
+    <script src="https://sdk.cashfree.com/js/v3/cashfree.js"></script>
+    <style>
+      body {
+        margin: 0;
+        min-height: 100vh;
+        display: flex;
+        align-items: center;
+        justify-content: center;
+        font-family: system-ui, -apple-system, sans-serif;
+        background: #f8fafc;
+        color: #18181b;
+        padding: 20px;
+      }
+      .card {
+        max-width: 380px;
+        width: 100%;
+        background: #fff;
+        border-radius: 20px;
+        padding: 28px 22px;
+        text-align: center;
+        box-shadow: 0 12px 32px rgba(0, 0, 0, 0.08);
+        border: 1px solid #e5e7eb;
+      }
+      .brand {
+        display: inline-block;
+        background: #ffca20;
+        color: #18181b;
+        font-weight: 900;
+        padding: 6px 16px;
+        border-radius: 999px;
+        font-size: 16px;
+        margin-bottom: 14px;
+      }
+      .btn {
+        width: 100%;
+        padding: 14px;
+        border: none;
+        border-radius: 14px;
+        background: #18181b;
+        color: #ffca20;
+        font-size: 15px;
+        font-weight: 800;
+        cursor: pointer;
+        margin-top: 16px;
+      }
+      .muted {
+        color: #64748b;
+        font-size: 13px;
+        line-height: 1.5;
+      }
+      .err {
+        color: #dc2626;
+        font-size: 13px;
+        font-weight: 700;
+        margin-top: 12px;
+      }
+    </style>
+  </head>
+  <body>
+    <div class="card">
+      <div class="brand">GoTurant Pay</div>
+      <h2 style="margin: 0 0 8px; font-size: 19px;">Opening Secure Checkout...</h2>
+      <p id="statusMsg" class="muted">
+        Please wait while we connect you to UPI, Cards &amp; NetBanking.
+      </p>
+      <div id="errMsg" class="err"></div>
+      <button id="payBtn" class="btn" onclick="startCheckout()" style="display:none;">
+        Proceed to Pay
+      </button>
+    </div>
+    <script>
+      const params = new URLSearchParams(window.location.search);
+      const sessionId = (params.get('session') || '').trim();
+      const modeParam = (params.get('mode') || 'production').trim().toLowerCase();
+      const mode = modeParam === 'sandbox' ? 'sandbox' : 'production';
+
+      function startCheckout() {
+        const errEl = document.getElementById('errMsg');
+        const btn = document.getElementById('payBtn');
+        if (!sessionId) {
+          errEl.textContent = 'Invalid or expired payment session.';
+          return;
+        }
+        if (typeof window.Cashfree !== 'function') {
+          errEl.textContent = 'Payment script loading slow. Tap Proceed to retry.';
+          btn.style.display = 'block';
+          return;
+        }
+        try {
+          const cf = window.Cashfree({ mode });
+          cf.checkout({
+            paymentSessionId: sessionId,
+            redirectTarget: '_self',
+          }).then(function (result) {
+            if (result && result.error) {
+              errEl.textContent = result.error.message || 'Payment interrupted. Please try again.';
+              btn.style.display = 'block';
+            }
+          });
+        } catch (e) {
+          errEl.textContent = 'Could not launch checkout. Tap Proceed to retry.';
+          btn.style.display = 'block';
+        }
+      }
+
+      window.addEventListener('load', function () {
+        document.getElementById('payBtn').style.display = 'block';
+        setTimeout(startCheckout, 250);
+      });
+    </script>
+  </body>
+</html>
