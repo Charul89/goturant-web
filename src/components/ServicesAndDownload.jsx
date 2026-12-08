@@ -1,5 +1,5 @@
 import React from 'react';
-import { ArrowRight, Facebook, Instagram, Linkedin, Play, Smartphone, Twitter } from 'lucide-react';
+import { ArrowRight, Facebook, Instagram, Linkedin, MessageSquareHeart, Play, Smartphone, Twitter } from 'lucide-react';
 
 export const SERVICES_META = [
   {
@@ -28,7 +28,20 @@ export const SERVICES_META = [
   },
 ];
 
-export function OurServicesSection({ onSelectVehicle, estimateFare, freeCaptains }) {
+export const PARCEL_SERVICE_META = {
+  key: 'parcel',
+  title: 'Parcel',
+  subtitle: 'Quick, secure & insured deliveries',
+  img: './images/service_parcel.svg',
+};
+
+export function OurServicesSection({
+  onSelectVehicle,
+  onSelectParcel,
+  estimateFare,
+  countNearbyFreeCaptains,
+}) {
+  const allCards = [...SERVICES_META, PARCEL_SERVICE_META];
   return (
     <section className="section-wrap" id="services-section">
       <div className="container">
@@ -36,23 +49,37 @@ export function OurServicesSection({ onSelectVehicle, estimateFare, freeCaptains
         <div className="yellow-bar" />
 
         <div className="services-grid">
-          {SERVICES_META.map((s) => {
-            const fare = estimateFare(s.key);
-            const free = freeCaptains.filter((c) => c.vehicle_category === s.key).length;
+          {allCards.map((s) => {
+            const isParcel = s.key === 'parcel';
+            const fare = isParcel ? 0 : estimateFare(s.key);
+            const free = isParcel
+              ? ['bike', 'auto', 'e_rickshaw'].reduce(
+                  (sum, k) => sum + countNearbyFreeCaptains(k),
+                  0
+                )
+              : countNearbyFreeCaptains(s.key);
             return (
               <div
                 key={s.key}
                 className="service-card"
-                onClick={() => onSelectVehicle(s.key)}
+                onClick={() =>
+                  isParcel ? onSelectParcel() : onSelectVehicle(s.key)
+                }
                 role="button"
                 tabIndex={0}
               >
                 <div style={{ flex: 1 }}>
                   <div style={{ fontSize: 21, fontWeight: 900, color: '#1f2937' }}>{s.title}</div>
                   <div style={{ fontSize: 14, color: '#4b5563', marginTop: 4 }}>{s.subtitle}</div>
-                  <div style={{ marginTop: 8, fontSize: 12, fontWeight: 800, color: '#16a34a' }}>
-                    {fare > 0 ? `Est. ₹${fare} • ` : ''}
-                    {free > 0 ? `${free} Captains free nearby` : 'Tap to book'}
+                  <div style={{ marginTop: 8, fontSize: 12, fontWeight: 800, color: free > 0 ? '#16a34a' : '#64748b' }}>
+                    {!isParcel && fare > 0 && free > 0 ? `Est. ₹${fare} • ` : ''}
+                    {free === 1
+                      ? '1 Captain free nearby'
+                      : free > 1
+                      ? `${free} Captains free nearby`
+                      : isParcel
+                      ? 'Send Bike / Auto / E-Rickshaw parcel'
+                      : 'Tap to check availability'}
                   </div>
                 </div>
                 <img src={s.img} alt={s.title} className="service-thumb" />
@@ -135,7 +162,7 @@ export function DownloadNowSection({ passengerUrl, captainUrl }) {
   );
 }
 
-export function BlackFooter({ passengerPlayUrl, passengerAppStoreUrl, captainPlayUrl, contactInfo, onOpenLegal, onScrollBook }) {
+export function BlackFooter({ passengerPlayUrl, passengerAppStoreUrl, captainPlayUrl, contactInfo, onOpenLegal, onOpenFeedback, onScrollBook }) {
   const email = (contactInfo?.email || 'support@goturant.dpdns.org').trim();
   const phone = (contactInfo?.phone || '+919236780472').trim();
   const address = (contactInfo?.address || 'Faridapur, Kasolar, Kanpur Dehat, 209715, Uttar Pradesh').trim();
@@ -177,6 +204,10 @@ export function BlackFooter({ passengerPlayUrl, passengerAppStoreUrl, captainPla
             <button className="footer-link-btn" onClick={onScrollBook}>Home</button>
             <button className="footer-link-btn" onClick={() => onOpenLegal('about')}>About Us</button>
             <button className="footer-link-btn" onClick={() => onOpenLegal('safety')}>Safety Shield</button>
+            <button className="footer-link-btn" onClick={onOpenFeedback} style={{ color: '#ffca20', fontWeight: 800 }}>
+              <MessageSquareHeart size={13} style={{ verticalAlign: 'middle', marginRight: 5 }} />
+              Share Feedback
+            </button>
             <button className="footer-link-btn" onClick={() => onOpenLegal('contact')}>Contact Us</button>
             <button className="footer-link-btn" onClick={() => onOpenLegal('privacy')}>Privacy Policy</button>
             <button className="footer-link-btn" onClick={() => onOpenLegal('refund')}>Refund &amp; Cancellation Policy</button>

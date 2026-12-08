@@ -6,9 +6,11 @@ import {
   LogOut,
   MapPin,
   Menu,
+  MessageSquareHeart,
   Package,
   Phone,
   Smartphone,
+  Star,
   Target,
   Wallet,
   X,
@@ -42,6 +44,13 @@ export default function App() {
   const [drawerOpen, setDrawerOpen] = useState(false);
   const [legalTopic, setLegalTopic] = useState(null);
   const [authModalOpen, setAuthModalOpen] = useState(false);
+  const [serviceUnavailableOpen, setServiceUnavailableOpen] = useState(false);
+  const [feedbackModalOpen, setFeedbackModalOpen] = useState(false);
+  const [feedbackStars, setFeedbackStars] = useState(5);
+  const [feedbackPhone, setFeedbackPhone] = useState('');
+  const [feedbackText, setFeedbackText] = useState('');
+  const [feedbackMsg, setFeedbackMsg] = useState('');
+  const [otpSending, setOtpSending] = useState(false);
 
   const [settings, setSettings] = useState({});
   const [pricing, setPricing] = useState([]);
@@ -290,6 +299,21 @@ export default function App() {
     }).length;
   };
 
+  const activeServiceKeys =
+    bookingType === 'parcel'
+      ? ['bike', 'auto', 'e_rickshaw']
+      : ['e_rickshaw', 'auto', 'bike', 'cab'];
+
+  const isServiceAvailableNearby = activeServiceKeys.some(
+    (k) => isVehicleDistanceAllowed(k) && countNearbyFreeCaptains(k) > 0
+  );
+
+  useEffect(() => {
+    if (dropCoords && pricing.length > 0 && !isServiceAvailableNearby) {
+      setServiceUnavailableOpen(true);
+    }
+  }, [dropCoords, bookingType, pricing.length, isServiceAvailableNearby]);
+
   const estimateFare = (catKey) => {
     if (!dropCoords) return 0;
     const rule = pricing.find((p) => p.vehicle_category === catKey);
@@ -324,6 +348,10 @@ export default function App() {
     setStatusMsg('');
     if (!dropCoords) {
       setStatusMsg('Please search and choose your Drop location first.');
+      return;
+    }
+    if (!isServiceAvailableNearby) {
+      setServiceUnavailableOpen(true);
       return;
     }
     if (!profile) {
@@ -420,18 +448,55 @@ export default function App() {
   };
 
   const handleSendOtp = async (channel) => {
-    if (!supabase) return setStatusMsg('Supabase backend not configured.');
+    if (!supabase) return setStatusMsg('Service is temporarily unavailable.');
     const digits = phoneInput.replace(/\D/g, '');
     if (digits.length !== 10) return setStatusMsg('Enter a valid 10-digit mobile number.');
     const formatted = `+91${digits}`;
-    const { error } = await supabase.functions.invoke('send-otp', {
-      body: { phone: formatted, channel },
-    });
-    if (error) setStatusMsg(`OTP send failed: ${error.message}`);
-    else {
+    setOtpSending(true);
+    setStatusMsg('');
+    try {
+      const { data, error } = await supabase.functions.invoke('send-otp', {
+        body: { phone: formatted, channel },
+      });
+      if (error || data?.ok === false) {
+        let errTxt = data?.error || '';
+        if (!errTxt && error?.context && typeof error.context.json === 'function') {
+          try {
+            const parsed = await error.context.json();
+            errTxt = parsed?.error || '';
+          } catch (_) {}
+        }
+        setStatusMsg(errTxt || 'Unable to send OTP right now. Please try again.');
+        return;
+      }
       setPendingPhone(formatted);
       setOtpSent(true);
-      setStatusMsg(`OTP sent via ${channel.toUpperCase()}!`);
+      setStatusMsg(`6-digit OTP sent via ${channel.toUpperCase()} to ${formatted}.`);
+    } finally {
+      setOtpSending(false);
+    }
+  };
+
+  const handleSubmitFeedback = async (e) => {
+    e.preventDefault();
+    if (!supabase) return setFeedbackMsg('Feedback service unavailable.');
+    const comment = feedbackText.trim();
+    if (!comment) return setFeedbackMsg('Please write your feedback before submitting.');
+    const cleanPhone = feedbackPhone.replace(/\D/g, '').slice(-10);
+    const { error } = await supabase.from('support_tickets').insert({
+      profile_id: profile?.id || null,
+      user_phone: cleanPhone ? `+91${cleanPhone}` : (profile?.phone || 'Web Guest'),
+      user_role: 'passenger',
+      topic: `Web Feedback (${feedbackStars}/5 ★)`,
+      description: comment,
+      source_screen: 'goturant_web_feedback',
+      status: 'open',
+    });
+    if (error) {
+      setFeedbackMsg('Could not submit feedback right now. Please try again.');
+    } else {
+      setFeedbackText('');
+      setFeedbackMsg('Thank you! Your feedback was received by GoTurant.');
     }
   };
 
@@ -523,6 +588,15 @@ export default function App() {
             <button className="nav-link-btn" onClick={() => setLegalTopic('contact')}>
               Contact Us
             </button>
+            <button
+              className="nav-link-btn"
+              onClick={() => {
+                setFeedbackMsg('');
+                setFeedbackModalOpen(true);
+              }}
+            >
+              Feedback
+            </button>
           </nav>
 
           <div className="header-actions">
@@ -587,6 +661,16 @@ export default function App() {
           </button>
           <button className="drawer-row" onClick={() => { setDrawerOpen(false); setLegalTopic('contact'); }}>
             Contact Us
+          </button>
+          <button
+            className="drawer-row"
+            onClick={() => {
+              setDrawerOpen(false);
+              setFeedbackMsg('');
+              setFeedbackModalOpen(true);
+            }}
+          >
+            Share Feedback
           </button>
           {profile ? (
             <button className="drawer-row" onClick={() => { setDrawerOpen(false); handleWebLogout(); }}>
@@ -848,7 +932,8 @@ export default function App() {
                           cursor: 'pointer',
                         }}
                       >
-                        {v.title} {fare > 0 ? `• ₹${fare}` : ''}{' '}
+                        {v.title}{' '}
+                        {fare > 0 && isServiceAvailableNearby ? `• ₹${fare}` : ''}{' '}
                         {!allowed ? '(Long trip — Cab)' : `(${nearby} free)`}
                       </button>
                     );
@@ -925,13 +1010,45 @@ export default function App() {
                   </p>
                 )}
 
+                {dropCoords && !isServiceAvailableNearby && (
+                  <div
+                    style={{
+                      display: 'flex',
+                      alignItems: 'center',
+                      gap: 10,
+                      background: '#fef2f2',
+                      border: '1px solid #fecaca',
+                      borderRadius: 12,
+                      padding: '10px 12px',
+                      marginBottom: 10,
+                      color: '#991b1b',
+                      fontSize: 12,
+                      fontWeight: 700,
+                    }}
+                  >
+                    <AlertTriangle size={18} color="#dc2626" style={{ flexShrink: 0 }} />
+                    <span>Service unavailable — 0 free Captains near this pickup location right now.</span>
+                  </div>
+                )}
+
                 {statusMsg && (
                   <p style={{ fontSize: 13, fontWeight: 700, color: '#dc2626', marginBottom: 8 }}>{statusMsg}</p>
                 )}
 
-                <button type="button" className="btn-yellow-block" onClick={handleBookRideClick}>
+                <button
+                  type="button"
+                  className="btn-yellow-block"
+                  onClick={handleBookRideClick}
+                  style={
+                    dropCoords && !isServiceAvailableNearby
+                      ? { background: '#e2e8f0', color: '#475569' }
+                      : undefined
+                  }
+                >
                   {dropCoords
-                    ? `Book ${bookingType === 'parcel' ? 'Parcel' : 'Ride'} (${distanceKm} km • ₹${estimateFare(vehicleCat)} • ${settings.surge_enabled ? 'Peak Surge' : 'Zero Surge'})`
+                    ? !isServiceAvailableNearby
+                      ? 'Service unavailable for this route'
+                      : `Book ${bookingType === 'parcel' ? 'Parcel' : 'Ride'} (${distanceKm} km • ₹${estimateFare(vehicleCat)} • ${settings.surge_enabled ? 'Peak Surge' : 'Zero Surge'})`
                     : `Book ${bookingType === 'parcel' ? 'Parcel' : 'Ride'}`}
                 </button>
               </div>
@@ -944,14 +1061,20 @@ export default function App() {
         </div>
       </section>
 
-      {/* Our Services Section (Rapido Screenshot 2 Style) */}
+      {/* Our Services Section (Rapido Screenshot 2 Style + Parcel) */}
       <OurServicesSection
         onSelectVehicle={(key) => {
+          setBookingType('ride');
           setVehicleCat(key);
           window.scrollTo({ top: 0, behavior: 'smooth' });
         }}
+        onSelectParcel={() => {
+          setBookingType('parcel');
+          setVehicleCat((prev) => (prev === 'cab' ? 'bike' : prev));
+          window.scrollTo({ top: 0, behavior: 'smooth' });
+        }}
         estimateFare={estimateFare}
-        freeCaptains={freeCaptains}
+        countNearbyFreeCaptains={countNearbyFreeCaptains}
       />
 
       {/* What We Offer Storytelling Section */}
@@ -970,8 +1093,116 @@ export default function App() {
         captainPlayUrl={captainApkOrStore}
         contactInfo={contactInfo}
         onOpenLegal={(topic) => setLegalTopic(topic)}
+        onOpenFeedback={() => {
+          setFeedbackMsg('');
+          setFeedbackModalOpen(true);
+        }}
         onScrollBook={() => window.scrollTo({ top: 0, behavior: 'smooth' })}
       />
+
+      {/* Service Unavailable Modal (Rapido-Exact UX) */}
+      {serviceUnavailableOpen && (
+        <div className="modal-backdrop" onClick={() => setServiceUnavailableOpen(false)}>
+          <div className="modal-card" style={{ maxWidth: 400, textAlign: 'center' }} onClick={(e) => e.stopPropagation()}>
+            <div style={{ display: 'flex', justifyContent: 'center', marginBottom: 12 }}>
+              <AlertTriangle size={40} color="#ea580c" />
+            </div>
+            <h3 style={{ fontSize: 20, fontWeight: 900, marginBottom: 8 }}>Service unavailable</h3>
+            <p style={{ fontSize: 14, color: '#475569', lineHeight: 1.5, marginBottom: 20 }}>
+              Fare could not be calculated as no services are found for this route or location.
+            </p>
+            <button
+              type="button"
+              className="btn-yellow-block"
+              style={{ maxWidth: 160, margin: '0 auto', padding: '12px 24px', borderRadius: 10 }}
+              onClick={() => setServiceUnavailableOpen(false)}
+            >
+              Got it!
+            </button>
+          </div>
+        </div>
+      )}
+
+      {/* Customer Feedback Modal */}
+      {feedbackModalOpen && (
+        <div className="modal-backdrop" onClick={() => setFeedbackModalOpen(false)}>
+          <div className="modal-card" onClick={(e) => e.stopPropagation()}>
+            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 12 }}>
+              <h3 style={{ fontSize: 20, fontWeight: 900, display: 'flex', alignItems: 'center', gap: 8 }}>
+                <MessageSquareHeart size={20} color="#ca8a04" /> Share Feedback
+              </h3>
+              <button
+                onClick={() => setFeedbackModalOpen(false)}
+                style={{ background: '#f1f5f9', border: 'none', borderRadius: 99, padding: 6, cursor: 'pointer' }}
+              >
+                <X size={18} />
+              </button>
+            </div>
+            <form onSubmit={handleSubmitFeedback}>
+              <label style={{ fontSize: 12, fontWeight: 700, display: 'block', marginBottom: 6 }}>
+                Rate your GoTurant experience
+              </label>
+              <div style={{ display: 'flex', gap: 8, marginBottom: 12 }}>
+                {[1, 2, 3, 4, 5].map((star) => (
+                  <button
+                    key={star}
+                    type="button"
+                    onClick={() => setFeedbackStars(star)}
+                    style={{
+                      background: 'none',
+                      border: 'none',
+                      cursor: 'pointer',
+                      padding: 2,
+                    }}
+                  >
+                    <Star
+                      size={28}
+                      fill={star <= feedbackStars ? '#ffca20' : 'none'}
+                      color={star <= feedbackStars ? '#ca8a04' : '#cbd5e1'}
+                    />
+                  </button>
+                ))}
+              </div>
+              <label style={{ fontSize: 12, fontWeight: 700, display: 'block' }}>
+                Mobile Number (Optional)
+              </label>
+              <input
+                className="input-std"
+                maxLength={10}
+                placeholder="9876543210"
+                value={feedbackPhone}
+                onChange={(e) => setFeedbackPhone(e.target.value)}
+                style={{ marginBottom: 10 }}
+              />
+              <label style={{ fontSize: 12, fontWeight: 700, display: 'block' }}>
+                Your Feedback *
+              </label>
+              <textarea
+                className="input-std"
+                rows={4}
+                placeholder="Tell us what you loved or how we can improve GoTurant..."
+                value={feedbackText}
+                onChange={(e) => setFeedbackText(e.target.value)}
+              />
+              {feedbackMsg && (
+                <p
+                  style={{
+                    fontSize: 12,
+                    fontWeight: 700,
+                    marginTop: 8,
+                    color: feedbackMsg.startsWith('Thank') ? '#16a34a' : '#dc2626',
+                  }}
+                >
+                  {feedbackMsg}
+                </p>
+              )}
+              <button type="submit" className="btn-yellow-block" style={{ marginTop: 14, padding: 13 }}>
+                Submit Feedback
+              </button>
+            </form>
+          </div>
+        </div>
+      )}
 
       {/* OTP Login Modal (Triggered cleanly when user clicks Book Ride or Login) */}
       {authModalOpen && (
@@ -986,7 +1217,7 @@ export default function App() {
                 <X size={18} />
               </button>
             </div>
-            {statusMsg && <p style={{ fontSize: 12, color: '#dc2626', fontWeight: 700, marginBottom: 8 }}>{statusMsg}</p>}
+            {statusMsg && <p style={{ fontSize: 12, color: statusMsg.includes('sent') ? '#16a34a' : '#dc2626', fontWeight: 700, marginBottom: 8 }}>{statusMsg}</p>}
             {!otpSent ? (
               <div>
                 <label style={{ fontSize: 12, fontWeight: 700 }}>10-Digit Mobile Number (+91)</label>
@@ -1006,23 +1237,15 @@ export default function App() {
                   value={refInput}
                   onChange={(e) => setRefInput(e.target.value.toUpperCase())}
                 />
-                <div style={{ display: 'flex', gap: 10, marginTop: 14 }}>
-                  <button
-                    type="button"
-                    onClick={() => handleSendOtp('whatsapp')}
-                    style={{ flex: 1, padding: 13, borderRadius: 12, border: 'none', background: '#16a34a', color: '#fff', fontWeight: 800, cursor: 'pointer' }}
-                  >
-                    WhatsApp OTP
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => handleSendOtp('sms')}
-                    className="btn-yellow-block"
-                    style={{ flex: 1, padding: 13, fontSize: 14 }}
-                  >
-                    SMS OTP
-                  </button>
-                </div>
+                <button
+                  type="button"
+                  disabled={otpSending}
+                  onClick={() => handleSendOtp('sms')}
+                  className="btn-yellow-block"
+                  style={{ width: '100%', padding: 13, fontSize: 15, marginTop: 14 }}
+                >
+                  {otpSending ? 'Sending SMS OTP...' : 'Send OTP via SMS'}
+                </button>
               </div>
             ) : (
               <form onSubmit={handleVerifyOtp}>
