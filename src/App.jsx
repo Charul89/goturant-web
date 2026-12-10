@@ -50,19 +50,18 @@ export default function App() {
   const [feedbackPhone, setFeedbackPhone] = useState('');
   const [feedbackText, setFeedbackText] = useState('');
   const [feedbackMsg, setFeedbackMsg] = useState('');
-  const [otpSending, setOtpSending] = useState(false);
 
   const [settings, setSettings] = useState({});
   const [pricing, setPricing] = useState([]);
   const [localPlaces, setLocalPlaces] = useState([]);
   const [freeCaptains, setFreeCaptains] = useState([]);
 
-  // Auth & Profile
+  // Auth & Profile (Google Sign-In + Mobile Linking)
   const [phoneInput, setPhoneInput] = useState('');
-  const [otpInput, setOtpInput] = useState('');
-  const [otpSent, setOtpSent] = useState(false);
-  const [pendingPhone, setPendingPhone] = useState('');
   const [fullNameInput, setFullNameInput] = useState('');
+  const [googleUser, setGoogleUser] = useState(null);
+  const [needsGooglePhone, setNeedsGooglePhone] = useState(false);
+  const [googleSigningIn, setGoogleSigningIn] = useState(false);
   const [refInput, setRefInput] = useState(() => {
     const p = new URLSearchParams(window.location.search);
     return (p.get('ref') || localStorage.getItem('goturant_ref') || '').toUpperCase();
@@ -190,6 +189,78 @@ export default function App() {
   useEffect(() => {
     loadPublicData();
   }, [loadPublicData]);
+
+  const friendlyAuthError = useCallback((raw) => {
+    const msg = String(raw || '').trim();
+    const low = msg.toLowerCase();
+    if (!msg) return 'Sign-in could not be completed. Please try again.';
+    if (low.includes('provider') && low.includes('not enabled')) {
+      return 'Google Sign-In is being activated on the server. Please try again shortly.';
+    }
+    if (low.includes('access_denied') || low.includes('cancel')) {
+      return 'Google Sign-In was cancelled.';
+    }
+    return msg;
+  }, []);
+
+  const syncGoogleUser = useCallback(
+    async (user) => {
+      if (!supabase || !user?.email) return;
+      const rawEmail = String(user.email || '').trim();
+      const lowerEmail = rawEmail.toLowerCase();
+      if (!lowerEmail) return;
+      const gName = String(user.user_metadata?.full_name || user.user_metadata?.name || '').trim();
+      setGoogleUser({ email: lowerEmail, name: gName });
+      setFullNameInput((prev) => prev || gName);
+
+      const variants = [...new Set([lowerEmail, rawEmail].filter(Boolean))];
+      const { data: existing } = await supabase
+        .from('profiles')
+        .select('*')
+        .in('email', variants)
+        .order('created_at', { ascending: true })
+        .limit(1)
+        .maybeSingle();
+
+      if (existing) {
+        localStorage.setItem('goturant_web_phone', existing.phone);
+        setProfile(existing);
+        setNeedsGooglePhone(false);
+        setAuthModalOpen(false);
+        setStatusMsg('');
+      } else {
+        setNeedsGooglePhone(true);
+        setAuthModalOpen(true);
+      }
+    },
+    [supabase]
+  );
+
+  useEffect(() => {
+    const params = new URLSearchParams(window.location.search);
+    const hashParams = new URLSearchParams((window.location.hash || '').replace(/^#/, ''));
+    const authErr = params.get('error_description') || params.get('error') || hashParams.get('error_description') || hashParams.get('error');
+    if (authErr) {
+      setStatusMsg(friendlyAuthError(authErr));
+      setAuthModalOpen(true);
+      window.history.replaceState({}, document.title, window.location.pathname);
+    }
+
+    if (!supabase) return undefined;
+    supabase.auth.getSession().then(({ data: { session } }) => {
+      if (session?.user) {
+        syncGoogleUser(session.user);
+      }
+    });
+    const {
+      data: { subscription },
+    } = supabase.auth.onAuthStateChange((_event, session) => {
+      if (session?.user) {
+        syncGoogleUser(session.user);
+      }
+    });
+    return () => subscription.unsubscribe();
+  }, [supabase, syncGoogleUser, friendlyAuthError]);
 
   useEffect(() => {
     if (!supabase || !profile) return;
@@ -447,33 +518,116 @@ export default function App() {
     }
   };
 
-  const handleSendOtp = async (channel) => {
+  const handleGoogleSignIn = async () => {
     if (!supabase) return setStatusMsg('Service is temporarily unavailable.');
+    setGoogleSigningIn(true);
+    setStatusMsg('');
+    try {
+      const { error } = await supabase.auth.signInWithOAuth({
+        provider: 'google',
+        options: {
+          redirectTo: window.location.origin,
+        },
+      });
+      if (error) {
+        setStatusMsg(friendlyAuthError(error.message));
+      }
+    } catch (err) {
+      setStatusMsg(friendlyAuthError(err?.message));
+    } finally {
+      setGoogleSigningIn(false);
+    }
+  };
+
+  const handleSwitchGoogleAccount = async () => {
+    if (supabase) {
+      try {
+        await supabase.auth.signOut();
+      } catch (_) {}
+    }
+    setGoogleUser(null);
+    setNeedsGooglePhone(false);
+    setPhoneInput('');
+    setStatusMsg('');
+  };
+
+  const handleCompleteGooglePhone = async (e) => {
+    e.preventDefault();
+    if (!supabase || !googleUser?.email) return setStatusMsg('Please sign in with Google first.');
     const digits = phoneInput.replace(/\D/g, '');
     if (digits.length !== 10) return setStatusMsg('Enter a valid 10-digit mobile number.');
     const formatted = `+91${digits}`;
-    setOtpSending(true);
+    const cleanName = fullNameInput.trim() || googleUser.name || '';
+    const cleanRef = refInput.trim().toUpperCase();
+
+    setGoogleSigningIn(true);
     setStatusMsg('');
     try {
-      const { data, error } = await supabase.functions.invoke('send-otp', {
-        body: { phone: formatted, channel },
-      });
-      if (error || data?.ok === false) {
-        let errTxt = data?.error || '';
-        if (!errTxt && error?.context && typeof error.context.json === 'function') {
-          try {
-            const parsed = await error.context.json();
-            errTxt = parsed?.error || '';
-          } catch (_) {}
-        }
-        setStatusMsg(errTxt || 'Unable to send OTP right now. Please try again.');
+      const { data: existing, error: fetchErr } = await supabase
+        .from('profiles')
+        .select('*')
+        .eq('phone', formatted)
+        .maybeSingle();
+
+      if (fetchErr) {
+        setStatusMsg('Could not verify your mobile number. Please try again.');
         return;
       }
-      setPendingPhone(formatted);
-      setOtpSent(true);
-      setStatusMsg(`6-digit OTP sent via ${channel.toUpperCase()} to ${formatted}.`);
+
+      let prof = existing;
+      if (existing) {
+        const existingEmail = String(existing.email || '').trim().toLowerCase();
+        if (existingEmail && existingEmail !== googleUser.email) {
+          setStatusMsg(
+            'This mobile number is already linked to another Google account. Please enter a different mobile number or sign in with that Google account.'
+          );
+          return;
+        }
+        const patch = { email: googleUser.email };
+        if (!String(existing.full_name || '').trim() && cleanName) {
+          patch.full_name = cleanName;
+          patch.onboarding_stage = 'profile_done';
+        }
+        const { data: updated, error: updErr } = await supabase
+          .from('profiles')
+          .update(patch)
+          .eq('id', existing.id)
+          .select()
+          .single();
+        if (updErr) {
+          setStatusMsg('Could not link your account right now. Please try again.');
+          return;
+        }
+        prof = updated;
+      } else {
+        const code = `GT${Math.floor(1000 + Math.random() * 8999)}`;
+        const { data: inserted, error: insErr } = await supabase
+          .from('profiles')
+          .insert({
+            phone: formatted,
+            email: googleUser.email,
+            full_name: cleanName,
+            role: 'passenger',
+            referral_code: code,
+            referred_by_code: cleanRef,
+            onboarding_stage: cleanName ? 'profile_done' : 'started',
+          })
+          .select()
+          .single();
+        if (insErr) {
+          setStatusMsg('Could not create your profile right now. Please try again.');
+          return;
+        }
+        prof = inserted;
+      }
+
+      localStorage.setItem('goturant_web_phone', prof.phone);
+      setProfile(prof);
+      setNeedsGooglePhone(false);
+      setAuthModalOpen(false);
+      setStatusMsg('Signed in! Tap Book Ride to confirm your trip.');
     } finally {
-      setOtpSending(false);
+      setGoogleSigningIn(false);
     }
   };
 
@@ -500,37 +654,6 @@ export default function App() {
     }
   };
 
-  const handleVerifyOtp = async (e) => {
-    e.preventDefault();
-    if (!supabase || otpInput.trim().length !== 6) return setStatusMsg('Enter 6-digit OTP.');
-    const { error } = await supabase.functions.invoke('verify-otp', {
-      body: { phone: pendingPhone, code: otpInput.trim() },
-    });
-    if (error) return setStatusMsg('Invalid or expired OTP.');
-
-    let { data: prof } = await supabase.from('profiles').select('*').eq('phone', pendingPhone).maybeSingle();
-    if (!prof) {
-      const code = `GT${Math.floor(1000 + Math.random() * 8999)}`;
-      const ins = await supabase
-        .from('profiles')
-        .insert({
-          phone: pendingPhone,
-          full_name: fullNameInput.trim(),
-          role: 'passenger',
-          referral_code: code,
-          referred_by_code: refInput.trim().toUpperCase(),
-          onboarding_stage: fullNameInput.trim() ? 'profile_done' : 'started',
-        })
-        .select()
-        .single();
-      prof = ins.data;
-    }
-    localStorage.setItem('goturant_web_phone', pendingPhone);
-    setProfile(prof);
-    setAuthModalOpen(false);
-    setStatusMsg('Verified! Tap Book Ride to confirm your trip.');
-  };
-
   const handleCancelRide = async () => {
     if (!supabase || !activeRide) return;
     await supabase.from('rides').update({ status: 'cancelled' }).eq('id', activeRide.id);
@@ -540,10 +663,17 @@ export default function App() {
     refreshActiveRide();
   };
 
-  const handleWebLogout = () => {
+  const handleWebLogout = async () => {
     if (!window.confirm('Logout of GoTurant Web?')) return;
+    if (supabase) {
+      try {
+        await supabase.auth.signOut();
+      } catch (_) {}
+    }
     localStorage.removeItem('goturant_web_phone');
     setProfile(null);
+    setGoogleUser(null);
+    setNeedsGooglePhone(false);
     setActiveRide(null);
   };
 
@@ -678,7 +808,7 @@ export default function App() {
             </button>
           ) : (
             <button className="drawer-row" onClick={() => { setDrawerOpen(false); setAuthModalOpen(true); }}>
-              Login with OTP
+              Sign in with Google
             </button>
           )}
           <button
@@ -728,7 +858,7 @@ export default function App() {
                   onClick={() => setAuthModalOpen(true)}
                   style={{ background: 'none', border: 'none', color: '#111827', fontWeight: 800, fontSize: 13, cursor: 'pointer', textDecoration: 'underline' }}
                 >
-                  Login / OTP
+                  Sign in with Google
                 </button>
               )}
             </div>
@@ -1204,12 +1334,14 @@ export default function App() {
         </div>
       )}
 
-      {/* OTP Login Modal (Triggered cleanly when user clicks Book Ride or Login) */}
+      {/* Google Sign-In + Mobile Linking Modal */}
       {authModalOpen && (
         <div className="modal-backdrop" onClick={() => setAuthModalOpen(false)}>
           <div className="modal-card" onClick={(e) => e.stopPropagation()}>
             <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 12 }}>
-              <h3 style={{ fontSize: 20, fontWeight: 900 }}>Verify Mobile to Continue</h3>
+              <h3 style={{ fontSize: 20, fontWeight: 900 }}>
+                {googleUser && needsGooglePhone ? 'Add Mobile Number' : 'Sign in to GoTurant'}
+              </h3>
               <button
                 onClick={() => setAuthModalOpen(false)}
                 style={{ background: '#f1f5f9', border: 'none', borderRadius: 99, padding: 6, cursor: 'pointer' }}
@@ -1217,10 +1349,101 @@ export default function App() {
                 <X size={18} />
               </button>
             </div>
-            {statusMsg && <p style={{ fontSize: 12, color: statusMsg.includes('sent') ? '#16a34a' : '#dc2626', fontWeight: 700, marginBottom: 8 }}>{statusMsg}</p>}
-            {!otpSent ? (
+            {statusMsg && (
+              <p
+                style={{
+                  fontSize: 12,
+                  color: statusMsg.toLowerCase().includes('signed in') ? '#16a34a' : '#dc2626',
+                  fontWeight: 700,
+                  marginBottom: 10,
+                }}
+              >
+                {statusMsg}
+              </p>
+            )}
+            {!(googleUser && needsGooglePhone) ? (
               <div>
-                <label style={{ fontSize: 12, fontWeight: 700 }}>10-Digit Mobile Number (+91)</label>
+                <p style={{ fontSize: 13, color: '#475569', marginBottom: 14, lineHeight: 1.5 }}>
+                  Sign in instantly with your Google account to book GoTurant rides and track your live Captain.
+                </p>
+                <button
+                  type="button"
+                  disabled={googleSigningIn}
+                  onClick={handleGoogleSignIn}
+                  style={{
+                    width: '100%',
+                    padding: '13px 16px',
+                    fontSize: 15,
+                    fontWeight: 800,
+                    background: '#ffffff',
+                    color: '#111827',
+                    border: '2px solid #e2e8f0',
+                    borderRadius: 14,
+                    cursor: 'pointer',
+                    display: 'flex',
+                    alignItems: 'center',
+                    justifyContent: 'center',
+                    gap: 10,
+                    boxShadow: '0 4px 12px rgba(15, 23, 42, 0.06)',
+                  }}
+                >
+                  <svg width="20" height="20" viewBox="0 0 24 24" aria-hidden="true">
+                    <path
+                      fill="#4285F4"
+                      d="M23.745 12.27c0-.7-.06-1.4-.19-2.07H12v4.51h6.6c-.29 1.52-1.14 2.82-2.4 3.68v3.05h3.88c2.27-2.09 3.665-5.17 3.665-9.17Z"
+                    />
+                    <path
+                      fill="#34A853"
+                      d="M12 24c3.24 0 5.95-1.08 7.93-2.91l-3.88-3.05c-1.08.72-2.45 1.16-4.05 1.16-3.12 0-5.77-2.11-6.72-4.96H1.29v3.14C3.26 21.3 7.31 24 12 24Z"
+                    />
+                    <path
+                      fill="#FBBC05"
+                      d="M5.28 14.24c-.24-.72-.38-1.49-.38-2.24s.14-1.52.38-2.24V6.62H1.29C.47 8.24 0 10.06 0 12s.47 3.76 1.29 5.38l3.99-3.14Z"
+                    />
+                    <path
+                      fill="#EA4335"
+                      d="M12 4.75c1.77 0 3.35.61 4.6 1.8l3.42-3.42C17.95 1.19 15.24 0 12 0 7.31 0 3.26 2.7 1.29 6.62l3.99 3.14c.95-2.85 3.6-4.96 6.72-4.96Z"
+                    />
+                  </svg>
+                  <span>{googleSigningIn ? 'Opening Google...' : 'Continue with Google'}</span>
+                </button>
+              </div>
+            ) : (
+              <form onSubmit={handleCompleteGooglePhone}>
+                <div
+                  style={{
+                    background: '#f8fafc',
+                    border: '1px solid #e2e8f0',
+                    borderRadius: 12,
+                    padding: '8px 12px',
+                    marginBottom: 12,
+                    display: 'flex',
+                    justifyContent: 'space-between',
+                    alignItems: 'center',
+                    gap: 8,
+                  }}
+                >
+                  <span style={{ fontSize: 12, fontWeight: 700, color: '#16a34a', overflow: 'hidden', textOverflow: 'ellipsis' }}>
+                    ✓ {googleUser.email}
+                  </span>
+                  <button
+                    type="button"
+                    onClick={handleSwitchGoogleAccount}
+                    style={{ background: 'none', border: 'none', color: '#2563eb', fontWeight: 700, fontSize: 12, cursor: 'pointer' }}
+                  >
+                    Switch
+                  </button>
+                </div>
+                <label style={{ fontSize: 12, fontWeight: 700 }}>Full Name</label>
+                <input
+                  className="input-std"
+                  placeholder="Enter your name"
+                  value={fullNameInput}
+                  onChange={(e) => setFullNameInput(e.target.value)}
+                />
+                <label style={{ fontSize: 12, fontWeight: 700, display: 'block', marginTop: 10 }}>
+                  10-Digit Mobile Number (+91) *
+                </label>
                 <input
                   className="input-std"
                   maxLength={10}
@@ -1238,36 +1461,12 @@ export default function App() {
                   onChange={(e) => setRefInput(e.target.value.toUpperCase())}
                 />
                 <button
-                  type="button"
-                  disabled={otpSending}
-                  onClick={() => handleSendOtp('sms')}
+                  type="submit"
+                  disabled={googleSigningIn}
                   className="btn-yellow-block"
-                  style={{ width: '100%', padding: 13, fontSize: 15, marginTop: 14 }}
+                  style={{ width: '100%', marginTop: 14, padding: 13 }}
                 >
-                  {otpSending ? 'Sending SMS OTP...' : 'Send OTP via SMS'}
-                </button>
-              </div>
-            ) : (
-              <form onSubmit={handleVerifyOtp}>
-                <label style={{ fontSize: 12, fontWeight: 700 }}>Full Name (For new riders)</label>
-                <input
-                  className="input-std"
-                  placeholder="Enter your name"
-                  value={fullNameInput}
-                  onChange={(e) => setFullNameInput(e.target.value)}
-                />
-                <label style={{ fontSize: 12, fontWeight: 700, display: 'block', marginTop: 10 }}>
-                  6-Digit OTP
-                </label>
-                <input
-                  className="input-std"
-                  maxLength={6}
-                  placeholder="123456"
-                  value={otpInput}
-                  onChange={(e) => setOtpInput(e.target.value)}
-                />
-                <button type="submit" className="btn-yellow-block" style={{ marginTop: 14, padding: 13 }}>
-                  Verify &amp; Continue
+                  {googleSigningIn ? 'Saving...' : 'Save & Continue'}
                 </button>
               </form>
             )}
