@@ -464,7 +464,7 @@ export default function App() {
     const commission = Math.round((fare * (rule?.commission_percent || 12)) / 100);
     const otp = String(Math.floor(1000 + Math.random() * 9000));
     const dropOtp = String(Math.floor(1000 + Math.random() * 9000));
-    const rideCode = `${bookingType === 'parcel' ? 'GP' : 'GT'}-${Math.floor(1000 + Math.random() * 8999)}`;
+    const rideCode = `${bookingType === 'parcel' ? 'GP' : 'BK'}-${Math.floor(1000 + Math.random() * 8999)}`;
     const surgeApplied = Boolean(settings.surge_enabled)
       ? Math.min(Number(rule?.surge_multiplier || 1), Number(settings.max_surge_multiplier || 1.5))
       : 1.0;
@@ -870,7 +870,9 @@ export default function App() {
               <div style={{ background: '#ffffff', border: '2px solid #ffca20', borderRadius: 20, padding: 18 }}>
                 <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 8 }}>
                   <span style={{ background: '#fef3c7', color: '#92400e', fontWeight: 900, fontSize: 12, padding: '4px 10px', borderRadius: 99 }}>
-                    {activeRide.status.toUpperCase()} • {activeRide.ride_code}
+                    {activeRide.status === 'searching'
+                      ? 'SEARCHING CAPTAIN'
+                      : `${activeRide.status.toUpperCase()} • ${activeRide.ride_code}`}
                   </span>
                   <strong style={{ fontSize: 18 }}>₹{activeRide.final_fare}</strong>
                 </div>
@@ -1064,7 +1066,11 @@ export default function App() {
                       >
                         {v.title}{' '}
                         {fare > 0 && isServiceAvailableNearby ? `• ₹${fare}` : ''}{' '}
-                        {!allowed ? '(Long trip — Cab)' : `(${nearby} free)`}
+                        {!allowed
+                          ? '(Long trip — Cab)'
+                          : nearby > 0
+                            ? `(Captain Available • ${nearby})`
+                            : '(No Available Captain)'}
                       </button>
                     );
                   })}
