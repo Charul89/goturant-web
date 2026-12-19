@@ -65,7 +65,7 @@
   <body>
     <div class="card">
       <div class="brand">GoTurant Pay</div>
-      <h2 style="margin: 0 0 8px; font-size: 19px;">Opening Secure Checkout...</h2>
+      <h2 id="headingMsg" style="margin: 0 0 8px; font-size: 19px;">Opening Secure Checkout...</h2>
       <p id="statusMsg" class="muted">
         Please wait while we connect you to UPI, Cards &amp; NetBanking.
       </p>
@@ -79,8 +79,80 @@
       const sessionId = (params.get('session') || '').trim();
       const modeParam = (params.get('mode') || 'production').trim().toLowerCase();
       const mode = modeParam === 'sandbox' ? 'sandbox' : 'production';
+      const isDone = params.get('done') === '1';
+      const doneStatus = (params.get('status') || '').trim().toLowerCase();
+      const doneRef = (params.get('order_ref') || '').trim();
+
+      let payuPayload = null;
+      const hashStr = window.location.hash || '';
+      if (hashStr.startsWith('#payu=')) {
+        try {
+          const b64 = decodeURIComponent(hashStr.slice(6));
+          const bin = atob(b64);
+          const bytes = new Uint8Array(bin.length);
+          for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+          payuPayload = JSON.parse(new TextDecoder().decode(bytes));
+        } catch (e) {
+          payuPayload = null;
+        }
+      }
+
+      function showCompletionScreen() {
+        const heading = document.getElementById('headingMsg');
+        const statusEl = document.getElementById('statusMsg');
+        const errEl = document.getElementById('errMsg');
+        const btn = document.getElementById('payBtn');
+        btn.style.display = 'none';
+        if (doneStatus === 'success' || doneStatus === 'paid') {
+          heading.textContent = 'Payment Successful!';
+          heading.style.color = '#16a34a';
+          statusEl.textContent = 'Order ' + (doneRef || '') + ' verified. Return to your GoTurant app and tap Verify Payment / Refresh.';
+          errEl.textContent = '';
+        } else {
+          heading.textContent = 'Payment Not Completed';
+          heading.style.color = '#dc2626';
+          statusEl.textContent = 'Return to the GoTurant app to retry payment or pay via Cash.';
+          errEl.textContent = 'Status: ' + (doneStatus || 'cancelled');
+        }
+      }
+
+      function submitPayUForm() {
+        const errEl = document.getElementById('errMsg');
+        const btn = document.getElementById('payBtn');
+        if (!payuPayload || !payuPayload.action || !payuPayload.hash || !payuPayload.key) {
+          errEl.textContent = 'Invalid or expired PayU payment session.';
+          return;
+        }
+        const safeAction = String(payuPayload.action);
+        if (!safeAction.startsWith('https://secure.payu.in/') && !safeAction.startsWith('https://test.payu.in/')) {
+          errEl.textContent = 'Blocked untrusted checkout action URL.';
+          return;
+        }
+        const form = document.createElement('form');
+        form.method = 'POST';
+        form.action = safeAction;
+        const fields = ['key', 'txnid', 'amount', 'productinfo', 'firstname', 'email', 'phone', 'surl', 'furl', 'hash'];
+        for (const k of fields) {
+          if (payuPayload[k] === undefined || payuPayload[k] === null) continue;
+          const inp = document.createElement('input');
+          inp.type = 'hidden';
+          inp.name = k;
+          inp.value = String(payuPayload[k]);
+          form.appendChild(inp);
+        }
+        document.body.appendChild(form);
+        form.submit();
+      }
 
       function startCheckout() {
+        if (isDone) {
+          showCompletionScreen();
+          return;
+        }
+        if (payuPayload) {
+          submitPayUForm();
+          return;
+        }
         const errEl = document.getElementById('errMsg');
         const btn = document.getElementById('payBtn');
         if (!sessionId) {
@@ -110,6 +182,10 @@
       }
 
       window.addEventListener('load', function () {
+        if (isDone) {
+          showCompletionScreen();
+          return;
+        }
         document.getElementById('payBtn').style.display = 'block';
         setTimeout(startCheckout, 250);
       });
