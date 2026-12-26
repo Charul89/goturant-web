@@ -154,7 +154,7 @@ export default function App() {
       supabase.from('local_places').select('*'),
       supabase
         .from('captains')
-        .select('id, vehicle_category, current_lat, current_lng')
+        .select('id, vehicle_category, allow_lower_cab_tiers, current_lat, current_lng')
         .eq('kyc_status', 'approved')
         .eq('duty_status', 'free'),
       supabase.from('service_regions').select('*').eq('active', true),
@@ -412,17 +412,25 @@ export default function App() {
   const isVehicleDistanceAllowed = (catKey) => {
     if (!dropCoords) return true;
     const rule = pricing.find((p) => p.vehicle_category === catKey);
-    const defaultMax = { e_rickshaw: 15, bike: 40, auto: 50, cab: 600 }[catKey] ?? 50;
+    const defaultMax = { e_rickshaw: 15, bike: 40, auto: 50, cab_non_ac: 600, cab: 600, cab_suv: 800 }[catKey] ?? 50;
     const maxTrip = Number(rule?.max_trip_distance_km ?? defaultMax);
     return distanceKm <= maxTrip;
   };
 
+  const isCaptainEligibleForCategory = (capCat, rideCat, allowLower = true) => {
+    if (capCat === rideCat) return true;
+    if (!allowLower) return false;
+    if (capCat === 'cab' && rideCat === 'cab_non_ac') return true;
+    if (capCat === 'cab_suv' && (rideCat === 'cab' || rideCat === 'cab_non_ac')) return true;
+    return false;
+  };
+
   const countNearbyFreeCaptains = (catKey) => {
     const rule = pricing.find((p) => p.vehicle_category === catKey);
-    const defaultRad = { e_rickshaw: 3, bike: 4, auto: 5, cab: 10 }[catKey] ?? 5;
+    const defaultRad = { e_rickshaw: 3, bike: 4, auto: 5, cab_non_ac: 10, cab: 10, cab_suv: 12 }[catKey] ?? 5;
     const radius = Number(rule?.max_pickup_radius_km ?? defaultRad);
     return freeCaptains.filter((c) => {
-      if (c.vehicle_category !== catKey) return false;
+      if (!isCaptainEligibleForCategory(c.vehicle_category, catKey, c.allow_lower_cab_tiers !== false)) return false;
       if (!c.current_lat || !c.current_lng) return true;
       return haversineKm(pickupCoords, { lat: c.current_lat, lng: c.current_lng }) <= radius;
     }).length;
@@ -431,7 +439,7 @@ export default function App() {
   const activeServiceKeys =
     bookingType === 'parcel'
       ? ['bike', 'auto', 'e_rickshaw']
-      : ['e_rickshaw', 'auto', 'bike', 'cab'];
+      : ['e_rickshaw', 'auto', 'bike', 'cab_non_ac', 'cab', 'cab_suv'];
 
   const isServiceAvailableNearby = activeServiceKeys.some(
     (k) => isVehicleDistanceAllowed(k) && countNearbyFreeCaptains(k) > 0
@@ -569,8 +577,9 @@ export default function App() {
       );
       return;
     }
+    const isCabCat = (k) => k === 'cab' || k === 'cab_non_ac' || k === 'cab_suv';
     if (bookingType === 'parcel') {
-      if (vehicleCat === 'cab') {
+      if (isCabCat(vehicleCat)) {
         setStatusMsg('Parcel Delivery supports Bike (<=5 kg), Auto (<=25 kg), or E-Rickshaw (<=50 kg).');
         return;
       }
@@ -1086,7 +1095,7 @@ export default function App() {
                     type="button"
                     onClick={() => {
                       setBookingType('parcel');
-                      if (vehicleCat === 'cab') setVehicleCat('bike');
+                      if (vehicleCat === 'cab' || vehicleCat === 'cab_non_ac' || vehicleCat === 'cab_suv') setVehicleCat('bike');
                     }}
                     style={{
                       flex: 1,
@@ -1178,7 +1187,11 @@ export default function App() {
 
                 {/* Vehicle Quick Picker with Distance Cap & Radius Checks */}
                 <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap', marginBottom: 10 }}>
-                  {SERVICES_META.filter((v) => (bookingType === 'parcel' ? v.key !== 'cab' : true)).map((v) => {
+                  {SERVICES_META.filter((v) =>
+                    bookingType === 'parcel'
+                      ? !['cab', 'cab_non_ac', 'cab_suv'].includes(v.key)
+                      : true
+                  ).map((v) => {
                     const fare = estimateFare(v.key);
                     const allowed = isVehicleDistanceAllowed(v.key);
                     const nearby = countNearbyFreeCaptains(v.key);
@@ -1364,7 +1377,7 @@ export default function App() {
         }}
         onSelectParcel={() => {
           setBookingType('parcel');
-          setVehicleCat((prev) => (prev === 'cab' ? 'bike' : prev));
+          setVehicleCat((prev) => (['cab', 'cab_non_ac', 'cab_suv'].includes(prev) ? 'bike' : prev));
           window.scrollTo({ top: 0, behavior: 'smooth' });
         }}
         estimateFare={estimateFare}

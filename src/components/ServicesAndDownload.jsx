@@ -21,10 +21,22 @@ export const SERVICES_META = [
     img: './images/service_bike.svg',
   },
   {
+    key: 'cab_non_ac',
+    title: 'Cab Non-AC',
+    subtitle: 'Budget 4-seater, windows / without AC',
+    img: './images/service_cab_non_ac.svg',
+  },
+  {
     key: 'cab',
-    title: 'Cab',
-    subtitle: 'Comfort for every journey',
+    title: 'Cab AC',
+    subtitle: 'Cool AC Hatchback & Sedan rides',
     img: './images/service_cab.svg',
+  },
+  {
+    key: 'cab_suv',
+    title: 'Cab SUV',
+    subtitle: '6-7 Seater Ertiga / Innova family rides',
+    img: './images/service_cab_suv.svg',
   },
 ];
 
