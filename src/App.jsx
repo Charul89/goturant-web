@@ -55,6 +55,7 @@ export default function App() {
   const [pricing, setPricing] = useState([]);
   const [localPlaces, setLocalPlaces] = useState([]);
   const [freeCaptains, setFreeCaptains] = useState([]);
+  const [serviceRegions, setServiceRegions] = useState([]);
 
   // Auth & Profile (Google Sign-In + Mobile Linking)
   const [phoneInput, setPhoneInput] = useState('');
@@ -146,7 +147,7 @@ export default function App() {
 
   const loadPublicData = useCallback(async () => {
     if (!supabase) return;
-    const [setRes, priceRes, placeRes, capRes] = await Promise.all([
+    const [setRes, priceRes, placeRes, capRes, regRes] = await Promise.all([
       supabase.from('app_settings').select('*').eq('id', 1).maybeSingle(),
       supabase.from('pricing_rules').select('*'),
       supabase.from('local_places').select('*'),
@@ -155,11 +156,13 @@ export default function App() {
         .select('id, vehicle_category, current_lat, current_lng')
         .eq('kyc_status', 'approved')
         .eq('duty_status', 'free'),
+      supabase.from('service_regions').select('*').eq('active', true),
     ]);
     if (setRes.data) setSettings(setRes.data);
     if (priceRes.data) setPricing(priceRes.data);
     if (placeRes.data) setLocalPlaces(placeRes.data);
     if (capRes.data) setFreeCaptains(capRes.data);
+    if (regRes?.data) setServiceRegions(regRes.data);
 
     const savedPhone = localStorage.getItem('goturant_web_phone');
     if (savedPhone && !profile) {
@@ -415,8 +418,40 @@ export default function App() {
     }, 1300);
   };
 
+  const findRegionBan = (coords, label) => {
+    const cleanLabel = String(label || '').toLowerCase();
+    for (const r of serviceRegions || []) {
+      if (r.active === false || r.is_allowed !== false) continue;
+      if (r.applies_to === 'captain') continue;
+      let matched = false;
+      if (r.lat != null && r.lng != null && r.radius_km != null && coords) {
+        if (haversineKm(coords, { lat: Number(r.lat), lng: Number(r.lng) }) <= Number(r.radius_km)) {
+          matched = true;
+        }
+      }
+      const tokens = [r.pincode, r.village_area, r.city, r.district, r.state]
+        .map((x) => String(x || '').trim().toLowerCase())
+        .filter((x) => x.length >= 3);
+      if (!matched && tokens.some((t) => cleanLabel.includes(t))) {
+        matched = true;
+      }
+      if (matched) {
+        return r.ban_reason || 'Service temporarily suspended in this location.';
+      }
+    }
+    return null;
+  };
+
+  const activeRegionBan =
+    findRegionBan(pickupCoords, pickupQuery) ||
+    (dropCoords ? findRegionBan(dropCoords, dropQuery) : null);
+
   const handleBookRideClick = async () => {
     setStatusMsg('');
+    if (activeRegionBan) {
+      setStatusMsg(`Service restricted in this area: ${activeRegionBan}`);
+      return;
+    }
     if (!dropCoords) {
       setStatusMsg('Please search and choose your Drop location first.');
       return;
@@ -1146,7 +1181,28 @@ export default function App() {
                   </p>
                 )}
 
-                {dropCoords && !isServiceAvailableNearby && (
+                {activeRegionBan && (
+                  <div
+                    style={{
+                      display: 'flex',
+                      alignItems: 'center',
+                      gap: 10,
+                      background: '#fef2f2',
+                      border: '1px solid #dc2626',
+                      borderRadius: 12,
+                      padding: '10px 12px',
+                      marginBottom: 10,
+                      color: '#991b1b',
+                      fontSize: 12,
+                      fontWeight: 800,
+                    }}
+                  >
+                    <AlertTriangle size={18} color="#dc2626" style={{ flexShrink: 0 }} />
+                    <span>Service Restricted in Area: {activeRegionBan}</span>
+                  </div>
+                )}
+
+                {dropCoords && !isServiceAvailableNearby && !activeRegionBan && (
                   <div
                     style={{
                       display: 'flex',
