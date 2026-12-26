@@ -53,6 +53,7 @@ export default function App() {
 
   const [settings, setSettings] = useState({});
   const [pricing, setPricing] = useState([]);
+  const [cityPricing, setCityPricing] = useState([]);
   const [localPlaces, setLocalPlaces] = useState([]);
   const [freeCaptains, setFreeCaptains] = useState([]);
   const [serviceRegions, setServiceRegions] = useState([]);
@@ -147,7 +148,7 @@ export default function App() {
 
   const loadPublicData = useCallback(async () => {
     if (!supabase) return;
-    const [setRes, priceRes, placeRes, capRes, regRes] = await Promise.all([
+    const [setRes, priceRes, placeRes, capRes, regRes, cityPriceRes] = await Promise.all([
       supabase.from('app_settings').select('*').eq('id', 1).maybeSingle(),
       supabase.from('pricing_rules').select('*'),
       supabase.from('local_places').select('*'),
@@ -157,12 +158,14 @@ export default function App() {
         .eq('kyc_status', 'approved')
         .eq('duty_status', 'free'),
       supabase.from('service_regions').select('*').eq('active', true),
+      supabase.from('city_pricing_rules').select('*').eq('is_active', true),
     ]);
     if (setRes.data) setSettings(setRes.data);
     if (priceRes.data) setPricing(priceRes.data);
     if (placeRes.data) setLocalPlaces(placeRes.data);
     if (capRes.data) setFreeCaptains(capRes.data);
     if (regRes?.data) setServiceRegions(regRes.data);
+    if (cityPriceRes?.data) setCityPricing(cityPriceRes.data);
 
     const savedPhone = localStorage.getItem('goturant_web_phone');
     if (savedPhone && !profile) {
@@ -171,7 +174,10 @@ export default function App() {
         .select('*')
         .eq('phone', savedPhone)
         .maybeSingle();
-      if (prof) setProfile(prof);
+      if (prof) {
+        setProfile(prof);
+        if (prof.cod_blocked) setPayMethod('upi');
+      }
     }
   }, [supabase, profile]);
 
@@ -437,10 +443,44 @@ export default function App() {
     }
   }, [dropCoords, bookingType, pricing.length, isServiceAvailableNearby]);
 
-  const estimateFare = (catKey) => {
-    if (!dropCoords) return 0;
-    const rule = pricing.find((p) => p.vehicle_category === catKey);
-    if (!rule) return 0;
+  const isNightChargeActive = () => {
+    if (!settings?.night_charge_enabled || Number(settings?.night_extra_percent || 0) <= 0) return false;
+    const istHour = new Date(Date.now() + 5.5 * 3600 * 1000).getUTCHours();
+    const s = Number(settings?.night_start_hour ?? 23);
+    const e = Number(settings?.night_end_hour ?? 5);
+    if (s === e) return true;
+    return s < e ? istHour >= s && istHour < e : istHour >= s || istHour < e;
+  };
+
+  const effectiveRuleFor = (catKey) => {
+    const globalRule = pricing.find((p) => p.vehicle_category === catKey);
+    if (!globalRule) return null;
+    const hay = `${pickupQuery || ''} ${profile?.city || ''} ${profile?.district || ''}`.toLowerCase();
+    let matched = null;
+    for (const cp of cityPricing || []) {
+      if (cp.vehicle_category !== catKey) continue;
+      const cCity = String(cp.city || '').trim().toLowerCase();
+      const cDist = String(cp.district || '').trim().toLowerCase();
+      if (cCity && hay.includes(cCity)) {
+        matched = cp;
+        break;
+      }
+      if (!matched && cDist && hay.includes(cDist)) matched = cp;
+    }
+    if (!matched) return globalRule;
+    return {
+      ...globalRule,
+      base_fare: matched.base_fare ?? globalRule.base_fare,
+      per_km_rate: matched.per_km_rate ?? globalRule.per_km_rate,
+      platform_fee: matched.platform_fee ?? globalRule.platform_fee,
+      commission_percent: matched.commission_percent ?? globalRule.commission_percent,
+    };
+  };
+
+  const estimateFareWithBreakdown = (catKey) => {
+    if (!dropCoords) return { fare: 0, nightFare: 0 };
+    const rule = effectiveRuleFor(catKey);
+    if (!rule) return { fare: 0, nightFare: 0 };
     const isParcel = bookingType === 'parcel';
     const base = isParcel ? Number(rule.parcel_base_fare ?? 20) : Number(rule.base_fare);
     const perKm = isParcel ? Number(rule.parcel_per_km ?? 8) : Number(rule.per_km_rate);
@@ -449,8 +489,13 @@ export default function App() {
       ? Math.min(Number(rule.surge_multiplier || 1), Number(settings.max_surge_multiplier || 1.5))
       : 1.0;
     const raw = (base + distanceKm * perKm) * mult + Number(rule.platform_fee || 0);
-    return Math.max(10, Math.round(raw));
+    const nightFare = isNightChargeActive()
+      ? Math.round((raw * Number(settings.night_extra_percent || 0)) / 100)
+      : 0;
+    return { fare: Math.max(10, Math.round(raw) + nightFare), nightFare };
   };
+
+  const estimateFare = (catKey) => estimateFareWithBreakdown(catKey).fare;
 
   const openInstalledApp = () => {
     const passengerLink = settings.passenger_play_store_url || settings.passenger_apk_url || '#download-section';
@@ -538,13 +583,18 @@ export default function App() {
         return;
       }
     }
+    if (profile?.cod_blocked && payMethod === 'cash') {
+      setStatusMsg('Cash (COD) is restricted on your account. Please select UPI / Wallet.');
+      setPayMethod('upi');
+      return;
+    }
     const freeCount = countNearbyFreeCaptains(vehicleCat);
     if (freeCount === 0) {
       setStatusMsg(`No free ${vehicleCat.replace('_', '-')} Captain within pickup radius right now. Try another vehicle.`);
       return;
     }
-    const fare = estimateFare(vehicleCat);
-    const rule = pricing.find((p) => p.vehicle_category === vehicleCat);
+    const { fare, nightFare } = estimateFareWithBreakdown(vehicleCat);
+    const rule = effectiveRuleFor(vehicleCat);
     const commission = Math.round((fare * (rule?.commission_percent || 12)) / 100);
     const otp = String(Math.floor(1000 + Math.random() * 9000));
     const dropOtp = String(Math.floor(1000 + Math.random() * 9000));
@@ -568,7 +618,8 @@ export default function App() {
         drop_lat: dropCoords.lat,
         drop_lng: dropCoords.lng,
         distance_km: distanceKm,
-        estimated_fare: fare,
+        estimated_fare: Math.max(10, fare - nightFare),
+        night_fare: nightFare,
         final_fare: fare,
         surge_multiplier: surgeApplied,
         commission_amount: commission,
@@ -1159,11 +1210,13 @@ export default function App() {
                     );
                   })}
                   <select
-                    value={payMethod}
+                    value={profile?.cod_blocked && payMethod === 'cash' ? 'upi' : payMethod}
                     onChange={(e) => setPayMethod(e.target.value)}
                     style={{ padding: '8px 10px', borderRadius: 12, border: '1px solid #e2e8f0', fontWeight: 700, fontSize: 12, background: '#fff' }}
                   >
-                    <option value="cash">Cash</option>
+                    <option value="cash" disabled={Boolean(profile?.cod_blocked)}>
+                      {profile?.cod_blocked ? 'Cash (COD Blocked)' : 'Cash'}
+                    </option>
                     <option value="upi">UPI / Gateway</option>
                     <option value="wallet">Wallet</option>
                   </select>
