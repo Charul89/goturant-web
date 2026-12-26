@@ -320,10 +320,36 @@ export default function App() {
       } catch (_) {}
     }
 
+    if (/^\d{6}$/.test(clean)) {
+      try {
+        const pRes = await fetch(`https://api.postalpincode.in/pincode/${clean}`);
+        const pData = await pRes.json();
+        const row = Array.isArray(pData) ? pData[0] : null;
+        if (row?.Status === 'Success' && Array.isArray(row.PostOffice) && row.PostOffice.length > 0) {
+          const firstPo = row.PostOffice[0];
+          const nRes = await fetch(
+            `https://nominatim.openstreetmap.org/search?q=${encodeURIComponent(`${firstPo.District}, ${firstPo.State}, India`)}&format=jsonv2&countrycodes=in&limit=2`
+          );
+          const nArr = await nRes.json();
+          if (Array.isArray(nArr) && nArr[0]) {
+            const center = { lat: Number(nArr[0].lat), lng: Number(nArr[0].lon) };
+            const villages = row.PostOffice.slice(0, 5).map((p) => p.Name).join(', ');
+            matches.push({
+              name: `PIN ${clean} • ${firstPo.District}`,
+              area: `${villages} (${firstPo.State})`,
+              lat: center.lat,
+              lng: center.lng,
+              distKm: haversineKm(pickupCoords, center),
+            });
+          }
+        }
+      } catch (_) {}
+    }
+
     if (matches.length < 4) {
       try {
         const res = await fetch(
-          `https://photon.komoot.io/api/?q=${encodeURIComponent(q)}&lat=${pickupCoords.lat}&lon=${pickupCoords.lng}&zoom=14&limit=6`
+          `https://photon.komoot.io/api/?q=${encodeURIComponent(q)}&lat=${pickupCoords.lat}&lon=${pickupCoords.lng}&limit=6`
         );
         const data = await res.json();
         for (const f of data.features || []) {
@@ -340,6 +366,29 @@ export default function App() {
             matches.push({
               name: nm,
               area,
+              lat,
+              lng,
+              distKm: haversineKm(pickupCoords, { lat, lng }),
+            });
+          }
+        }
+      } catch (_) {}
+    }
+
+    if (matches.length < 2) {
+      try {
+        const nRes = await fetch(
+          `https://nominatim.openstreetmap.org/search?q=${encodeURIComponent(q)}&format=jsonv2&countrycodes=in&limit=5`
+        );
+        const nArr = await nRes.json();
+        for (const item of Array.isArray(nArr) ? nArr : []) {
+          const lat = Number(item.lat);
+          const lng = Number(item.lon);
+          if (lat && lng) {
+            const disp = String(item.display_name || q);
+            matches.push({
+              name: disp.split(',')[0].trim() || q,
+              area: disp,
               lat,
               lng,
               distKm: haversineKm(pickupCoords, { lat, lng }),
