@@ -17,6 +17,7 @@ export function WebLiveMap({
   freeCaptains,
   activeRide,
   distanceKm,
+  height = 270,
   onPickMapPoint,
 }) {
   const mapElRef = useRef(null);
@@ -97,10 +98,21 @@ export function WebLiveMap({
         try {
           map.invalidateSize();
         } catch (_) {}
-      }, 200);
+      }, 150);
+    }
+
+    let ro = null;
+    if (typeof ResizeObserver !== 'undefined' && mapElRef.current) {
+      ro = new ResizeObserver(() => {
+        try {
+          mapInstRef.current?.invalidateSize();
+        } catch (_) {}
+      });
+      ro.observe(mapElRef.current);
     }
 
     return () => {
+      if (ro) ro.disconnect();
       if (mapInstRef.current) {
         mapInstRef.current.remove();
         mapInstRef.current = null;
@@ -178,8 +190,9 @@ export function WebLiveMap({
     if (activeRide && Number.isFinite(capLat) && Number.isFinite(capLng) && capLat !== 0) {
       const cIcon = L.divIcon({
         className: 'gt-pickup-div',
-        html: '<div style="transform:translate(-50%,-50%);background:#111827;color:#ffca20;border:2.5px solid #ffca20;padding:4px 8px;border-radius:999px;font-weight:900;font-size:11px;white-space:nowrap;box-shadow:0 4px 12px rgba(0,0,0,0.35);">🚕 Captain</div>',
+        html: '<div class="gt-captain-pill">🚕 Captain</div>',
         iconSize: [0, 0],
+        iconAnchor: [0, 0],
       });
       L.marker([capLat, capLng], { icon: cIcon })
         .bindPopup(
@@ -270,7 +283,7 @@ export function WebLiveMap({
           </p>
         </div>
       ) : (
-        <div ref={mapElRef} style={{ width: '100%', height: 370, background: '#e5e7eb' }} />
+        <div ref={mapElRef} style={{ width: '100%', height, background: '#e5e7eb' }} />
       )}
     </div>
   );

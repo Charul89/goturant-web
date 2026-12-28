@@ -83,13 +83,13 @@ export function OurServicesSection({
                 <div style={{ flex: 1 }}>
                   <div style={{ fontSize: 21, fontWeight: 900, color: '#1f2937' }}>{s.title}</div>
                   <div style={{ fontSize: 14, color: '#4b5563', marginTop: 4 }}>{s.subtitle}</div>
-                  <div style={{ marginTop: 8, fontSize: 12, fontWeight: 800, color: free > 0 ? '#16a34a' : '#64748b' }}>
-                    {!isParcel && fare > 0 && free > 0 ? `Est. ₹${fare} • ` : ''}
+                  <div style={{ marginTop: 8, fontSize: 12, fontWeight: 800, color: free > 0 ? '#16a34a' : '#4b5563' }}>
+                    {!isParcel && fare > 0 ? `Est. ₹${fare} • ` : ''}
                     {free > 0
                       ? `Captain Available (${free})`
                       : isParcel
                       ? 'Send Bike / Auto / E-Rickshaw parcel'
-                      : 'No Available Captain nearby'}
+                      : 'Check route fare & pickup'}
                   </div>
                 </div>
                 <img src={s.img} alt={s.title} className="service-thumb" />

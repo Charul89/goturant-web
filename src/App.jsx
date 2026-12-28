@@ -1,8 +1,12 @@
 import React, { useCallback, useEffect, useState } from 'react';
 import {
   AlertTriangle,
+  ArrowLeft,
+  ArrowUpDown,
+  Check,
   CheckCircle2,
   Clock,
+  Copy,
   Crosshair,
   LogOut,
   MapPin,
@@ -12,10 +16,12 @@ import {
   Phone,
   Plus,
   RefreshCw,
+  ShieldAlert,
   ShieldCheck,
   Smartphone,
   Star,
   Target,
+  User,
   Wallet,
   X,
 } from 'lucide-react';
@@ -28,6 +34,7 @@ import {
   DownloadNowSection,
   EarnCaptainSection,
   OurServicesSection,
+  PARCEL_SERVICE_META,
   SERVICES_META,
 } from './components/ServicesAndDownload';
 
@@ -49,7 +56,7 @@ export default function App() {
   const [drawerOpen, setDrawerOpen] = useState(false);
   const [legalTopic, setLegalTopic] = useState(null);
   const [authModalOpen, setAuthModalOpen] = useState(false);
-  const [serviceUnavailableOpen, setServiceUnavailableOpen] = useState(false);
+  const [webStep, setWebStep] = useState('hero'); // 'hero' | 'book'
   const [feedbackModalOpen, setFeedbackModalOpen] = useState(false);
   const [feedbackStars, setFeedbackStars] = useState(5);
   const [feedbackPhone, setFeedbackPhone] = useState('');
@@ -103,7 +110,19 @@ export default function App() {
   const [parcelDesc, setParcelDesc] = useState('');
   const [parcelPayer, setParcelPayer] = useState('sender');
   const [parcelSafeAck, setParcelSafeAck] = useState(false);
+  const [parcelVehCat, setParcelVehCat] = useState('bike');
   const [activeRide, setActiveRide] = useState(null);
+  const [pendingPaymentRide, setPendingPaymentRide] = useState(null);
+  const [justCompletedRide, setJustCompletedRide] = useState(null);
+  const [searchingSecondsLeft, setSearchingSecondsLeft] = useState(90);
+  const [searchTimeoutPrompt, setSearchTimeoutPrompt] = useState(null);
+  const [showActiveMap, setShowActiveMap] = useState(true);
+  const [showExtrasRow, setShowExtrasRow] = useState(false);
+  const [sosNotice, setSosNotice] = useState('');
+  const [copyDone, setCopyDone] = useState(false);
+  const [rideStars, setRideStars] = useState(5);
+  const [rideReview, setRideReview] = useState('');
+  const [ratingBusy, setRatingBusy] = useState(false);
   const [statusMsg, setStatusMsg] = useState('');
 
   useEffect(() => {
@@ -200,13 +219,86 @@ export default function App() {
     const { data } = await supabase
       .from('rides')
       .select(
-        '*, captains:captain_id(captain_code, vehicle_number, vehicle_model, current_lat, current_lng, profiles:profile_id(full_name, phone))'
+        '*, captains:captain_id(captain_code, vehicle_number, vehicle_model, profile_photo_url, rating, current_lat, current_lng, profiles:profile_id(full_name, phone))'
       )
       .eq('passenger_id', profile.id)
       .in('status', ['searching', 'accepted', 'arriving', 'started'])
       .order('created_at', { ascending: false })
       .limit(1);
-    setActiveRide(data?.[0] || null);
+
+    const active = data?.[0] || null;
+    if (active) {
+      if (active.status === 'searching') {
+        const createdMs = active.created_at ? new Date(active.created_at).getTime() : Date.now();
+        const elapsed = Math.max(0, Math.floor((Date.now() - createdMs) / 1000));
+        if (elapsed >= 90) {
+          await supabase
+            .from('rides')
+            .update({
+              status: 'cancelled',
+              cancelled_by: 'system',
+              cancel_reason: 'No Captain accepted within 90 seconds',
+              cancelled_at: new Date().toISOString(),
+            })
+            .eq('id', active.id);
+          setActiveRide(null);
+          setSearchingSecondsLeft(0);
+          if (elapsed < 180) {
+            setSearchTimeoutPrompt({
+              title: 'Captains Busy Right Now',
+              reason: `No ${active.vehicle_category.replace('_', '-')} Captain accepted within 90 seconds. You can retry or switch vehicles.`,
+            });
+          } else {
+            setStatusMsg('Previous expired ride search was cleared automatically.');
+          }
+          return;
+        }
+        setSearchingSecondsLeft(Math.max(1, 90 - elapsed));
+      } else {
+        setSearchTimeoutPrompt(null);
+      }
+      setActiveRide(active);
+      setPendingPaymentRide(null);
+      setJustCompletedRide(null);
+      return;
+    }
+
+    setActiveRide(null);
+    // Check completed UPI/Wallet rides within 24h still waiting for payment (e.g. BK-8441)
+    const since24h = new Date(Date.now() - 24 * 3600 * 1000).toISOString();
+    const { data: unpaid } = await supabase
+      .from('rides')
+      .select(
+        '*, captains:captain_id(captain_code, vehicle_number, vehicle_model, profile_photo_url, rating, current_lat, current_lng, profiles:profile_id(full_name, phone))'
+      )
+      .eq('passenger_id', profile.id)
+      .eq('status', 'completed')
+      .neq('payment_method', 'cash')
+      .eq('payment_status', 'pending')
+      .eq('accounting_settled', false)
+      .gte('created_at', since24h)
+      .order('created_at', { ascending: false })
+      .limit(1);
+
+    if (unpaid?.[0]) {
+      setPendingPaymentRide(unpaid[0]);
+      setJustCompletedRide(null);
+      return;
+    }
+    setPendingPaymentRide(null);
+
+    // Show recent completed unrated ride (last 2 hours) so rider can submit rating cleanly
+    const since2h = new Date(Date.now() - 2 * 3600 * 1000).toISOString();
+    const { data: doneRecent } = await supabase
+      .from('rides')
+      .select('id, ride_code, final_fare, payment_method, payment_status, captain_id, passenger_rating, pickup_name, drop_name, captains:captain_id(captain_code, profiles:profile_id(full_name))')
+      .eq('passenger_id', profile.id)
+      .eq('status', 'completed')
+      .is('passenger_rating', null)
+      .gte('completed_at', since2h)
+      .order('completed_at', { ascending: false })
+      .limit(1);
+    setJustCompletedRide(doneRecent?.[0] || null);
   }, [supabase, profile]);
 
   const verifyWebPaymentOrder = useCallback(async (orderRef, rideId) => {
@@ -571,11 +663,23 @@ export default function App() {
     (k) => isVehicleDistanceAllowed(k) && countNearbyFreeCaptains(k) > 0
   );
 
+  // Smooth 1s countdown & sequential re-dispatch while Web ride is searching
   useEffect(() => {
-    if (dropCoords && pricing.length > 0 && !isServiceAvailableNearby) {
-      setServiceUnavailableOpen(true);
-    }
-  }, [dropCoords, bookingType, pricing.length, isServiceAvailableNearby]);
+    if (!activeRide || activeRide.status !== 'searching') return undefined;
+    const t = setInterval(() => {
+      setSearchingSecondsLeft((prev) => {
+        const next = Math.max(0, prev - 1);
+        if ([70, 50, 30, 10].includes(next) && supabase && activeRide?.id) {
+          supabase.rpc('dispatch_assign_next_captain', { p_ride_id: activeRide.id }).catch(() => {});
+        }
+        if (next === 0) {
+          refreshActiveRide();
+        }
+        return next;
+      });
+    }, 1000);
+    return () => clearInterval(t);
+  }, [activeRide?.id, activeRide?.status, supabase, refreshActiveRide]);
 
   const isNightChargeActive = () => {
     if (!settings?.night_charge_enabled || Number(settings?.night_extra_percent || 0) <= 0) return false;
@@ -611,11 +715,11 @@ export default function App() {
     };
   };
 
-  const estimateFareWithBreakdown = (catKey) => {
+  const estimateFareWithBreakdown = (catKey, forceParcel) => {
     if (!dropCoords) return { fare: 0, nightFare: 0 };
     const rule = effectiveRuleFor(catKey);
     if (!rule) return { fare: 0, nightFare: 0 };
-    const isParcel = bookingType === 'parcel';
+    const isParcel = typeof forceParcel === 'boolean' ? forceParcel : bookingType === 'parcel';
     const base = isParcel ? Number(rule.parcel_base_fare ?? 20) : Number(rule.base_fare);
     const perKm = isParcel ? Number(rule.parcel_per_km ?? 8) : Number(rule.per_km_rate);
     const surgeOn = Boolean(settings.surge_enabled);
@@ -629,7 +733,7 @@ export default function App() {
     return { fare: Math.max(10, Math.round(raw) + nightFare), nightFare };
   };
 
-  const estimateFare = (catKey) => estimateFareWithBreakdown(catKey).fare;
+  const estimateFare = (catKey, forceParcel) => estimateFareWithBreakdown(catKey, forceParcel).fare;
 
   const openInstalledApp = () => {
     const passengerLink = settings.passenger_play_store_url || settings.passenger_apk_url || '#download-section';
@@ -676,16 +780,13 @@ export default function App() {
 
   const handleBookRideClick = async () => {
     setStatusMsg('');
+    setSearchTimeoutPrompt(null);
     if (activeRegionBan) {
       setStatusMsg(`Service restricted in this area: ${activeRegionBan}`);
       return;
     }
     if (!dropCoords) {
       setStatusMsg('Please search and choose your Drop location first.');
-      return;
-    }
-    if (!isServiceAvailableNearby) {
-      setServiceUnavailableOpen(true);
       return;
     }
     if (!profile) {
@@ -696,16 +797,16 @@ export default function App() {
       setStatusMsg('Backend is not connected.');
       return;
     }
-    if (!isVehicleDistanceAllowed(vehicleCat)) {
-      const rule = pricing.find((p) => p.vehicle_category === vehicleCat);
+    const chosenCat = bookingType === 'parcel' ? parcelVehCat : vehicleCat;
+    if (!isVehicleDistanceAllowed(chosenCat)) {
+      const rule = pricing.find((p) => p.vehicle_category === chosenCat);
       setStatusMsg(
-        `Trip distance (${distanceKm} km) exceeds max limit (${rule?.max_trip_distance_km || 50} km) for ${vehicleCat.replace('_', '-')}. Please choose Cab AC or Cab SUV for longer trips.`
+        `Trip distance (${distanceKm} km) exceeds max limit (${rule?.max_trip_distance_km || 50} km) for ${chosenCat.replace('_', '-')}. Please choose Cab AC or Cab SUV for longer trips.`
       );
       return;
     }
-    const isCabCat = (k) => k === 'cab' || k === 'cab_non_ac' || k === 'cab_suv';
     if (bookingType === 'parcel') {
-      if (isCabCat(vehicleCat)) {
+      if (!['bike', 'auto', 'e_rickshaw'].includes(chosenCat)) {
         setStatusMsg('Parcel Delivery supports Bike (<=5 kg), Auto (<=25 kg), or E-Rickshaw (<=50 kg).');
         return;
       }
@@ -723,13 +824,19 @@ export default function App() {
       setPayMethod('upi');
       return;
     }
-    const freeCount = countNearbyFreeCaptains(vehicleCat);
+    const freeCount = countNearbyFreeCaptains(chosenCat);
     if (freeCount === 0) {
-      setStatusMsg(`No free ${vehicleCat.replace('_', '-')} Captain within pickup radius right now. Try another vehicle.`);
+      setStatusMsg(
+        `No free ${chosenCat.replace('_', '-')} Captain within pickup radius right now. Choose another available vehicle or retry shortly.`
+      );
       return;
     }
-    const { fare, nightFare } = estimateFareWithBreakdown(vehicleCat);
-    const rule = effectiveRuleFor(vehicleCat);
+    const { fare, nightFare } = estimateFareWithBreakdown(chosenCat);
+    const rule = effectiveRuleFor(chosenCat);
+    if (payMethod === 'wallet' && Number(profile.wallet_balance || 0) < fare) {
+      setStatusMsg(`Insufficient Wallet balance (₹${profile.wallet_balance || 0}). Add money or choose Cash / UPI.`);
+      return;
+    }
     const commission = Math.round((fare * (rule?.commission_percent || 12)) / 100);
     const otp = String(Math.floor(1000 + Math.random() * 9000));
     const dropOtp = String(Math.floor(1000 + Math.random() * 9000));
@@ -744,7 +851,7 @@ export default function App() {
         ride_code: rideCode,
         booking_type: bookingType,
         passenger_id: profile.id,
-        vehicle_category: vehicleCat,
+        vehicle_category: chosenCat,
         pickup_name: pickupQuery,
         pickup_landmark: pickupLandmark.trim(),
         pickup_lat: pickupCoords.lat,
@@ -783,17 +890,9 @@ export default function App() {
           await supabase.rpc('dispatch_assign_next_captain', { p_ride_id: inserted.id });
         } catch (_) {}
       }
+      setSearchingSecondsLeft(90);
       await refreshActiveRide();
-      if (payMethod === 'upi' && inserted?.id) {
-        setStatusMsg('Ride booked! Opening secure online payment checkout...');
-        await launchWebPayment({
-          amount: fare,
-          purpose: bookingType === 'parcel' ? 'parcel_payment' : 'ride_payment',
-          rideId: inserted.id,
-        });
-      } else {
-        setStatusMsg(`${bookingType === 'parcel' ? 'Parcel' : 'Ride'} requested! Matching nearest GoTurant Captain...`);
-      }
+      setStatusMsg('');
     }
   };
 
@@ -836,6 +935,75 @@ export default function App() {
     setStatusMsg('');
   };
 
+  const linkVerifiedGooglePhone = async ({ formatted, cleanName, cleanRef }) => {
+    const { data: existing, error: fetchErr } = await supabase
+      .from('profiles')
+      .select('*')
+      .eq('phone', formatted)
+      .maybeSingle();
+
+    if (fetchErr) {
+      setStatusMsg('Could not verify your mobile profile. Please try again.');
+      return false;
+    }
+
+    let prof = existing;
+    if (existing) {
+      const existingEmail = String(existing.email || '').trim().toLowerCase();
+      if (existingEmail && existingEmail !== googleUser.email) {
+        setStatusMsg(
+          'This mobile number is already linked to another Google account. Please switch your Google account.'
+        );
+        return false;
+      }
+      const patch = { email: googleUser.email };
+      if (!String(existing.full_name || '').trim() && cleanName) {
+        patch.full_name = cleanName;
+      }
+      patch.onboarding_stage = 'profile_done';
+      const { data: updated, error: updErr } = await supabase
+        .from('profiles')
+        .update(patch)
+        .eq('id', existing.id)
+        .select()
+        .single();
+      if (updErr) {
+        setStatusMsg('Could not link your account right now. Please try again.');
+        return false;
+      }
+      prof = updated;
+    } else {
+      const code = `GT${Math.floor(1000 + Math.random() * 8999)}`;
+      const { data: inserted, error: insErr } = await supabase
+        .from('profiles')
+        .insert({
+          phone: formatted,
+          email: googleUser.email,
+          full_name: cleanName,
+          role: 'passenger',
+          referral_code: code,
+          referred_by_code: cleanRef,
+          onboarding_stage: 'profile_done',
+        })
+        .select()
+        .single();
+      if (insErr) {
+        setStatusMsg('Could not create your profile right now. Please try again.');
+        return false;
+      }
+      prof = inserted;
+    }
+
+    setProfile(prof);
+    if (prof.cod_blocked) setPayMethod('upi');
+    setNeedsGooglePhone(false);
+    setOtpSent(false);
+    setOtpCode('');
+    setAuthModalOpen(false);
+    setStatusMsg('');
+    return true;
+  };
+
   const handleSendPhoneOtp = async (e) => {
     e.preventDefault();
     if (!supabase || !googleUser?.email) return setStatusMsg('Please sign in with Google first.');
@@ -844,6 +1012,7 @@ export default function App() {
     const digits = phoneInput.replace(/\D/g, '');
     if (digits.length !== 10) return setStatusMsg('Enter a valid 10-digit mobile number.');
     const formatted = `+91${digits}`;
+    const cleanRef = refInput.trim().toUpperCase();
 
     setGoogleSigningIn(true);
     setStatusMsg('');
@@ -869,10 +1038,22 @@ export default function App() {
       const resData = res?.data || {};
       if (res.error || resData.ok === false) {
         const rawErr = String(resData.error || res.error?.message || '').trim();
-        setStatusMsg(
-          rawErr ||
-            'Mobile OTP service is currently paused on server. Enable WhatsApp or Fast2SMS OTP in Admin Settings before registering a new Web mobile number.'
-        );
+        const lowErr = rawErr.toLowerCase();
+        // When server SMS/WhatsApp OTP is paused to save cost, finish via verified Google OAuth + duplicate check
+        if (
+          lowErr.includes('paused') ||
+          lowErr.includes('unavailable') ||
+          lowErr.includes('not configured') ||
+          res.error
+        ) {
+          if (chk?.exists && chk?.has_email && !chk?.same_email) {
+            setStatusMsg('This mobile number belongs to another Google account.');
+            return;
+          }
+          await linkVerifiedGooglePhone({ formatted, cleanName, cleanRef });
+          return;
+        }
+        setStatusMsg(rawErr || 'Unable to send OTP right now. Please try again.');
         return;
       }
       setOtpSent(true);
@@ -905,72 +1086,7 @@ export default function App() {
         setStatusMsg(vRes?.data?.error || 'Invalid or expired 6-digit OTP. Please try again.');
         return;
       }
-
-      const { data: existing, error: fetchErr } = await supabase
-        .from('profiles')
-        .select('*')
-        .eq('phone', formatted)
-        .maybeSingle();
-
-      if (fetchErr) {
-        setStatusMsg('Could not verify your mobile profile. Please try again.');
-        return;
-      }
-
-      let prof = existing;
-      if (existing) {
-        const existingEmail = String(existing.email || '').trim().toLowerCase();
-        if (existingEmail && existingEmail !== googleUser.email) {
-          setStatusMsg(
-            'This mobile number is already linked to another Google account. Please switch your Google account.'
-          );
-          return;
-        }
-        const patch = { email: googleUser.email };
-        if (!String(existing.full_name || '').trim() && cleanName) {
-          patch.full_name = cleanName;
-        }
-        patch.onboarding_stage = 'profile_done';
-        const { data: updated, error: updErr } = await supabase
-          .from('profiles')
-          .update(patch)
-          .eq('id', existing.id)
-          .select()
-          .single();
-        if (updErr) {
-          setStatusMsg('Could not link your account right now. Please try again.');
-          return;
-        }
-        prof = updated;
-      } else {
-        const code = `GT${Math.floor(1000 + Math.random() * 8999)}`;
-        const { data: inserted, error: insErr } = await supabase
-          .from('profiles')
-          .insert({
-            phone: formatted,
-            email: googleUser.email,
-            full_name: cleanName,
-            role: 'passenger',
-            referral_code: code,
-            referred_by_code: cleanRef,
-            onboarding_stage: 'profile_done',
-          })
-          .select()
-          .single();
-        if (insErr) {
-          setStatusMsg('Could not create your profile right now. Please try again.');
-          return;
-        }
-        prof = inserted;
-      }
-
-      setProfile(prof);
-      if (prof.cod_blocked) setPayMethod('upi');
-      setNeedsGooglePhone(false);
-      setOtpSent(false);
-      setOtpCode('');
-      setAuthModalOpen(false);
-      setStatusMsg('OTP verified & signed in! Tap Book Ride to confirm.');
+      await linkVerifiedGooglePhone({ formatted, cleanName, cleanRef });
     } finally {
       setGoogleSigningIn(false);
     }
@@ -1005,7 +1121,94 @@ export default function App() {
     if (activeRide.captain_id) {
       await supabase.from('captains').update({ duty_status: 'free' }).eq('id', activeRide.captain_id);
     }
+    setActiveRide(null);
     refreshActiveRide();
+  };
+
+  const handleConfirmAcceptedRide = async () => {
+    if (!supabase || !activeRide) return;
+    await supabase.from('rides').update({ passenger_confirmed: true }).eq('id', activeRide.id);
+    refreshActiveRide();
+  };
+
+  const handleWebSos = async (targetRide) => {
+    if (!supabase || !profile) return setAuthModalOpen(true);
+    const lat = Number(targetRide?.pickup_lat || pickupCoords.lat);
+    const lng = Number(targetRide?.pickup_lng || pickupCoords.lng);
+    try {
+      await supabase.from('sos_alerts').insert({
+        ride_id: targetRide?.id || null,
+        triggered_by_phone: profile.phone || 'Web User',
+        triggered_by_role: 'passenger',
+        lat,
+        lng,
+        status: 'active',
+      });
+      if (targetRide?.id) {
+        await supabase.from('rides').update({ sos_triggered: true }).eq('id', targetRide.id);
+      }
+      setSosNotice('SOS Alert sent to Office Admin! Emergency Helplines: Police 112 • Ambulance 108');
+    } catch (_) {
+      setSosNotice('Emergency Helplines: Call Police 112 or Ambulance 108 immediately.');
+    }
+  };
+
+  const handleCopyShareLink = async (rideObj) => {
+    const capLat = rideObj?.captains?.current_lat || rideObj?.pickup_lat || pickupCoords.lat;
+    const capLng = rideObj?.captains?.current_lng || rideObj?.pickup_lng || pickupCoords.lng;
+    const shareUrl = `https://goturantbike.dpdns.org/?ride=${encodeURIComponent(rideObj?.ride_code || '')}`;
+    const text = `GoTurant Live Ride (${rideObj?.ride_code || ''})\nPickup: ${rideObj?.pickup_name || pickupQuery}\nDrop: ${rideObj?.drop_name || dropQuery}\nLocation: https://maps.google.com/?q=${capLat},${capLng}\nTrack: ${shareUrl}`;
+    try {
+      await navigator.clipboard.writeText(text);
+    } catch (_) {
+      // ignore clipboard fallback
+    }
+    setCopyDone(true);
+    setTimeout(() => setCopyDone(false), 2500);
+  };
+
+  const handleSubmitRideRating = async (rideObj) => {
+    if (!supabase || !rideObj?.id) return;
+    setRatingBusy(true);
+    try {
+      await supabase
+        .from('rides')
+        .update({
+          passenger_rating: rideStars,
+          passenger_review: rideReview.trim(),
+        })
+        .eq('id', rideObj.id);
+      if (rideObj.captain_id) {
+        const { data: cap } = await supabase
+          .from('captains')
+          .select('rating, rating_count')
+          .eq('id', rideObj.captain_id)
+          .maybeSingle();
+        if (cap) {
+          const oldR = Number(cap.rating ?? 4.8);
+          const cnt = Number(cap.rating_count ?? 1);
+          const nextCnt = cnt + 1;
+          const nextR = Number(((oldR * cnt + rideStars) / nextCnt).toFixed(1));
+          await supabase.from('captains').update({ rating: nextR, rating_count: nextCnt }).eq('id', rideObj.captain_id);
+        }
+      }
+      setJustCompletedRide(null);
+      setRideReview('');
+      setPaymentBanner({ ok: true, text: 'Thank you for rating your GoTurant Captain!' });
+      refreshActiveRide();
+    } finally {
+      setRatingBusy(false);
+    }
+  };
+
+  const handleSwapLocations = () => {
+    if (!dropCoords) return;
+    const oldPCoords = pickupCoords;
+    const oldPQuery = pickupQuery;
+    setPickupCoords(dropCoords);
+    setPickupQuery(dropQuery);
+    setDropCoords(oldPCoords);
+    setDropQuery(oldPQuery);
   };
 
   const handlePickMapPoint = useCallback(async (mode, coords) => {
@@ -1203,471 +1406,986 @@ export default function App() {
         </div>
       )}
 
-      {/* Hero Section (Rapido Screenshot 1 Style: Big Title, Direct Inputs, Yellow Book Ride CTA + Curved Fleet Banner) */}
+      {/* Hero / Interactive 4-Step Booking Section (Exact Rapido Web Flow) */}
       <section className="hero-section" id="hero-booking">
-        <div className="container hero-grid">
-          <div>
-            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 8 }}>
-              <span style={{ fontSize: 12, fontWeight: 800, color: '#1b4388', letterSpacing: 0.6 }}>
-                GOTURANT • FAST LOCAL RIDES
-              </span>
-              {profile ? (
-                <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
+        {(() => {
+          const focusedRide = activeRide || pendingPaymentRide;
+          const isTripScreen = Boolean(focusedRide || justCompletedRide || searchTimeoutPrompt);
+          const selectedMeta =
+            SERVICES_META.find((m) => m.key === (bookingType === 'parcel' ? parcelVehCat : vehicleCat)) ||
+            SERVICES_META[0];
+          const chosenCat = bookingType === 'parcel' ? parcelVehCat : vehicleCat;
+          const chosenFare = dropCoords ? estimateFare(chosenCat) : 0;
+
+          if (!isTripScreen && webStep === 'hero') {
+            return (
+              <div className="container hero-grid">
+                <div>
+                  <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 10 }}>
+                    <span style={{ fontSize: 12, fontWeight: 800, color: '#1b4388', letterSpacing: 0.6 }}>
+                      GOTURANT • FAST LOCAL RIDES
+                    </span>
+                    {profile ? (
+                      <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setStatusMsg('');
+                            setWalletModalOpen(true);
+                          }}
+                          style={{
+                            display: 'inline-flex',
+                            alignItems: 'center',
+                            gap: 5,
+                            background: '#dcfce7',
+                            color: '#166534',
+                            border: '1px solid #86efac',
+                            borderRadius: 999,
+                            padding: '4px 10px',
+                            fontSize: 12,
+                            fontWeight: 800,
+                            cursor: 'pointer',
+                          }}
+                        >
+                          <Wallet size={12} /> ₹{profile.wallet_balance || 0} <Plus size={12} />
+                        </button>
+                        <button
+                          onClick={handleWebLogout}
+                          style={{ background: 'none', border: 'none', color: '#dc2626', fontWeight: 700, fontSize: 12, cursor: 'pointer' }}
+                        >
+                          <LogOut size={13} style={{ verticalAlign: 'middle' }} /> Logout
+                        </button>
+                      </div>
+                    ) : (
+                      <button
+                        onClick={() => setAuthModalOpen(true)}
+                        style={{ background: 'none', border: 'none', color: '#111827', fontWeight: 800, fontSize: 13, cursor: 'pointer', textDecoration: 'underline' }}
+                      >
+                        Sign in with Google
+                      </button>
+                    )}
+                  </div>
+
+                  {paymentBanner && (
+                    <div
+                      style={{
+                        display: 'flex',
+                        alignItems: 'center',
+                        justifyContent: 'space-between',
+                        gap: 10,
+                        padding: '10px 12px',
+                        borderRadius: 12,
+                        marginBottom: 12,
+                        fontSize: 12.5,
+                        fontWeight: 800,
+                        background: paymentBanner.ok ? '#dcfce7' : '#fef3c7',
+                        color: paymentBanner.ok ? '#166534' : '#92400e',
+                        border: `1px solid ${paymentBanner.ok ? '#16a34a' : '#f59e0b'}`,
+                      }}
+                    >
+                      <span style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
+                        {paymentBanner.ok ? <CheckCircle2 size={16} /> : <AlertTriangle size={16} />}
+                        {paymentBanner.text}
+                      </span>
+                      <button
+                        type="button"
+                        onClick={() => setPaymentBanner(null)}
+                        style={{ background: 'none', border: 'none', cursor: 'pointer', color: 'inherit' }}
+                      >
+                        <X size={15} />
+                      </button>
+                    </div>
+                  )}
+
+                  <h1 className="hero-title">India&apos;s Fast Ride-hailing App</h1>
+                  <p className="hero-subtitle">Quick, Affordable rides at your doorstep</p>
+
+                  <div className="location-field">
+                    <MapPin size={19} color="#111827" />
+                    <input
+                      className="location-input"
+                      value={pickupQuery}
+                      onChange={(e) => {
+                        setPickupQuery(e.target.value);
+                        searchPlaces(e.target.value, setPickupSuggestions);
+                      }}
+                      placeholder="Enter Pickup Location"
+                    />
+                    <button
+                      type="button"
+                      onClick={detectGps}
+                      title="Detect Current GPS"
+                      style={{ background: '#f1f5f9', border: 'none', borderRadius: 8, padding: 6, cursor: 'pointer' }}
+                    >
+                      <Crosshair size={16} color="#16a34a" />
+                    </button>
+                  </div>
+                  {pickupSuggestions.length > 0 && (
+                    <div className="suggestions-box">
+                      {pickupSuggestions.map((s, idx) => (
+                        <div
+                          key={idx}
+                          className="suggestion-row"
+                          onClick={() => {
+                            setPickupQuery(s.name);
+                            setPickupCoords({ lat: s.lat, lng: s.lng });
+                            setPickupSuggestions([]);
+                          }}
+                        >
+                          <strong>{s.name}</strong> <span style={{ color: '#6b7280' }}>{s.area}</span>
+                        </div>
+                      ))}
+                    </div>
+                  )}
+
+                  <div className="location-field">
+                    <Target size={19} color="#111827" />
+                    <input
+                      className="location-input"
+                      value={dropQuery}
+                      onChange={(e) => {
+                        setDropQuery(e.target.value);
+                        setDropCoords(null);
+                        searchPlaces(e.target.value, setDropSuggestions);
+                      }}
+                      placeholder="Enter Drop Location"
+                    />
+                  </div>
+                  {dropSuggestions.length > 0 && (
+                    <div className="suggestions-box">
+                      {dropSuggestions.map((s, idx) => (
+                        <div
+                          key={idx}
+                          className="suggestion-row"
+                          onClick={() => {
+                            setDropQuery(s.name);
+                            setDropCoords({ lat: s.lat, lng: s.lng });
+                            setDropSuggestions([]);
+                            setStatusMsg('');
+                            setWebStep('book');
+                          }}
+                        >
+                          <strong>{s.name}</strong> <span style={{ color: '#6b7280' }}>{s.area}</span>
+                          {s.distKm > 80 && (
+                            <span style={{ marginLeft: 6, fontSize: 11, color: '#dc2626', fontWeight: 800 }}>
+                              <AlertTriangle size={11} style={{ verticalAlign: 'middle' }} /> {s.distKm} km away!
+                            </span>
+                          )}
+                        </div>
+                      ))}
+                    </div>
+                  )}
+
+                  {statusMsg && (
+                    <p style={{ fontSize: 13, fontWeight: 700, color: '#dc2626', marginBottom: 8 }}>{statusMsg}</p>
+                  )}
+
                   <button
                     type="button"
+                    className="btn-yellow-block"
                     onClick={() => {
                       setStatusMsg('');
-                      setWalletModalOpen(true);
-                    }}
-                    style={{
-                      display: 'inline-flex',
-                      alignItems: 'center',
-                      gap: 5,
-                      background: '#dcfce7',
-                      color: '#166534',
-                      border: '1px solid #86efac',
-                      borderRadius: 999,
-                      padding: '4px 10px',
-                      fontSize: 12,
-                      fontWeight: 800,
-                      cursor: 'pointer',
-                    }}
-                  >
-                    <Wallet size={12} /> ₹{profile.wallet_balance || 0} <Plus size={12} />
-                  </button>
-                  <button
-                    onClick={handleWebLogout}
-                    style={{ background: 'none', border: 'none', color: '#dc2626', fontWeight: 700, fontSize: 12, cursor: 'pointer' }}
-                  >
-                    <LogOut size={13} style={{ verticalAlign: 'middle' }} /> Logout
-                  </button>
-                </div>
-              ) : (
-                <button
-                  onClick={() => setAuthModalOpen(true)}
-                  style={{ background: 'none', border: 'none', color: '#111827', fontWeight: 800, fontSize: 13, cursor: 'pointer', textDecoration: 'underline' }}
-                >
-                  Sign in with Google
-                </button>
-              )}
-            </div>
-
-            {paymentBanner && (
-              <div
-                style={{
-                  display: 'flex',
-                  alignItems: 'center',
-                  justifyContent: 'space-between',
-                  gap: 10,
-                  padding: '10px 12px',
-                  borderRadius: 12,
-                  marginBottom: 12,
-                  fontSize: 12.5,
-                  fontWeight: 800,
-                  background: paymentBanner.ok ? '#dcfce7' : '#fef3c7',
-                  color: paymentBanner.ok ? '#166534' : '#92400e',
-                  border: `1px solid ${paymentBanner.ok ? '#16a34a' : '#f59e0b'}`,
-                }}
-              >
-                <span style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
-                  {paymentBanner.ok ? <CheckCircle2 size={16} /> : <AlertTriangle size={16} />}
-                  {paymentBanner.text}
-                </span>
-                <button
-                  type="button"
-                  onClick={() => setPaymentBanner(null)}
-                  style={{ background: 'none', border: 'none', cursor: 'pointer', color: 'inherit' }}
-                >
-                  <X size={15} />
-                </button>
-              </div>
-            )}
-
-            <h1 className="hero-title">India&apos;s Fast Ride-hailing App</h1>
-            <p className="hero-subtitle">Quick, Affordable rides at your doorstep</p>
-
-            {activeRide ? (
-              <div style={{ background: '#ffffff', border: '2px solid #ffca20', borderRadius: 20, padding: 18 }}>
-                <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 8 }}>
-                  <span style={{ background: '#fef3c7', color: '#92400e', fontWeight: 900, fontSize: 12, padding: '4px 10px', borderRadius: 99 }}>
-                    {activeRide.status === 'searching'
-                      ? 'SEARCHING CAPTAIN'
-                      : `${activeRide.status.toUpperCase()} • ${activeRide.ride_code}`}
-                  </span>
-                  <strong style={{ fontSize: 18 }}>₹{activeRide.final_fare}</strong>
-                </div>
-                <div style={{ fontSize: 13, color: '#374151', marginBottom: 10 }}>
-                  <strong>{activeRide.pickup_name}</strong> → <strong>{activeRide.drop_name}</strong> ({activeRide.distance_km} km)
-                </div>
-                <div style={{ background: '#111827', color: '#fff', borderRadius: 14, padding: 12, display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
-                  <span style={{ fontSize: 12 }}>
-                    {activeRide.status === 'started' ? 'Smart Drop PIN:' : 'Pickup OTP (Share with Captain):'}
-                  </span>
-                  <strong style={{ background: '#ffca20', color: '#111827', padding: '4px 12px', borderRadius: 8, fontSize: 18, letterSpacing: 2 }}>
-                    {activeRide.status === 'started' && activeRide.drop_otp ? activeRide.drop_otp : activeRide.otp}
-                  </strong>
-                </div>
-                {activeRide.captains && (
-                  <div style={{ marginTop: 10, fontSize: 13, background: '#f8fafc', padding: 10, borderRadius: 12 }}>
-                    <strong>{activeRide.captains.profiles?.full_name}</strong> ({activeRide.captains.captain_code}) • {activeRide.captains.vehicle_number}{' '}
-                    <a href={`tel:${activeRide.captains.profiles?.phone || ''}`} style={{ color: '#16a34a', fontWeight: 800, marginLeft: 6 }}>
-                      <Phone size={13} style={{ verticalAlign: 'middle' }} /> Call
-                    </a>
-                  </div>
-                )}
-                {activeRide.payment_method === 'upi' && activeRide.payment_status === 'paid' && (
-                  <div
-                    style={{
-                      marginTop: 10,
-                      padding: 10,
-                      borderRadius: 12,
-                      background: '#dcfce7',
-                      color: '#166534',
-                      fontWeight: 800,
-                      fontSize: 13,
-                      textAlign: 'center',
-                    }}
-                  >
-                    <CheckCircle2 size={15} style={{ verticalAlign: 'middle', marginRight: 6 }} />
-                    Paid Online Verified (₹{activeRide.final_fare})
-                  </div>
-                )}
-                {activeRide.payment_method === 'upi' && activeRide.payment_status !== 'paid' && (
-                  <div style={{ display: 'flex', gap: 8, marginTop: 10 }}>
-                    <button
-                      type="button"
-                      disabled={paymentBusy}
-                      onClick={() =>
-                        launchWebPayment({
-                          amount: activeRide.final_fare,
-                          purpose: activeRide.booking_type === 'parcel' ? 'parcel_payment' : 'ride_payment',
-                          rideId: activeRide.id,
-                        })
-                      }
-                      style={{ flex: 2, padding: 11, borderRadius: 12, border: 'none', background: '#16a34a', color: '#fff', fontWeight: 800, cursor: 'pointer' }}
-                    >
-                      {paymentBusy ? 'Opening Checkout...' : `Pay Online (₹${activeRide.final_fare})`}
-                    </button>
-                    <button
-                      type="button"
-                      disabled={paymentBusy}
-                      onClick={() => verifyWebPaymentOrder('', activeRide.id)}
-                      style={{ flex: 1, padding: 11, borderRadius: 12, border: '1px solid #cbd5e1', background: '#fff', color: '#111827', fontWeight: 800, cursor: 'pointer', fontSize: 12 }}
-                    >
-                      <RefreshCw size={12} style={{ verticalAlign: 'middle', marginRight: 4 }} />
-                      Verify
-                    </button>
-                  </div>
-                )}
-                {activeRide.status !== 'started' && (
-                  <button
-                    onClick={handleCancelRide}
-                    style={{ marginTop: 12, width: '100%', padding: 11, borderRadius: 12, border: 'none', background: '#fee2e2', color: '#dc2626', fontWeight: 800, cursor: 'pointer' }}
-                  >
-                    Cancel Ride
-                  </button>
-                )}
-              </div>
-            ) : (
-              <div>
-                <div style={{ display: 'flex', gap: 8, marginBottom: 10 }}>
-                  <button
-                    type="button"
-                    onClick={() => setBookingType('ride')}
-                    style={{
-                      flex: 1,
-                      padding: '8px 12px',
-                      borderRadius: 12,
-                      border: bookingType === 'ride' ? '2px solid #111827' : '1px solid #cbd5e1',
-                      background: bookingType === 'ride' ? '#ffca20' : '#ffffff',
-                      fontWeight: 800,
-                      cursor: 'pointer',
+                      setWebStep('book');
                     }}
                   >
                     Book Ride
                   </button>
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setBookingType('parcel');
-                      if (vehicleCat === 'cab' || vehicleCat === 'cab_non_ac' || vehicleCat === 'cab_suv') setVehicleCat('bike');
-                    }}
+                </div>
+
+                <div className="hero-curved-art">
+                  <img src="./images/hero_trio.jpg" alt="GoTurant Bike Taxi, Auto, E-Rickshaw & Cab Fleet" />
+                </div>
+              </div>
+            );
+          }
+
+          return (
+            <div className="container" style={{ maxWidth: 620 }}>
+              {/* Step 3: Looking for Ride (Matches Rapido Screenshots 7 & 9) */}
+              {activeRide && activeRide.status === 'searching' && (
+                <div className="looking-shell">
+                  <div
                     style={{
-                      flex: 1,
-                      padding: '8px 12px',
-                      borderRadius: 12,
-                      border: bookingType === 'parcel' ? '2px solid #111827' : '1px solid #cbd5e1',
-                      background: bookingType === 'parcel' ? '#ffca20' : '#ffffff',
-                      fontWeight: 800,
-                      cursor: 'pointer',
+                      width: 92,
+                      height: 92,
+                      borderRadius: '50%',
+                      background: '#fef3c7',
+                      margin: '0 auto 14px',
+                      display: 'flex',
+                      alignItems: 'center',
+                      justifyContent: 'center',
+                      border: '3px solid #ffca20',
                     }}
                   >
-                    <Package size={14} style={{ verticalAlign: 'middle', marginRight: 4 }} /> Send Parcel
-                  </button>
-                </div>
-
-                <div className="location-field">
-                  <MapPin size={19} color="#111827" />
-                  <input
-                    className="location-input"
-                    value={pickupQuery}
-                    onChange={(e) => {
-                      setPickupQuery(e.target.value);
-                      searchPlaces(e.target.value, setPickupSuggestions);
-                    }}
-                    placeholder="Enter Pickup Location"
-                  />
-                  <button
-                    type="button"
-                    onClick={detectGps}
-                    title="Detect Current GPS"
-                    style={{ background: '#f1f5f9', border: 'none', borderRadius: 8, padding: 6, cursor: 'pointer' }}
-                  >
-                    <Crosshair size={16} color="#16a34a" />
-                  </button>
-                </div>
-                {pickupSuggestions.length > 0 && (
-                  <div className="suggestions-box">
-                    {pickupSuggestions.map((s, idx) => (
-                      <div
-                        key={idx}
-                        className="suggestion-row"
-                        onClick={() => {
-                          setPickupQuery(s.name);
-                          setPickupCoords({ lat: s.lat, lng: s.lng });
-                          setPickupSuggestions([]);
-                        }}
-                      >
-                        <strong>{s.name}</strong> <span style={{ color: '#6b7280' }}>{s.area}</span>
-                      </div>
-                    ))}
+                    <User size={46} color="#111827" />
                   </div>
-                )}
+                  <div style={{ fontSize: 15, color: '#4b5563', fontWeight: 600 }}>Looking for your</div>
+                  <div style={{ fontSize: 22, fontWeight: 900, color: '#111827', marginTop: 2 }}>
+                    {activeRide.booking_type === 'parcel'
+                      ? 'Parcel Delivery'
+                      : `${(SERVICES_META.find((m) => m.key === activeRide.vehicle_category)?.title || activeRide.vehicle_category)} ride`}
+                  </div>
 
-                <div className="location-field">
-                  <Target size={19} color="#111827" />
-                  <input
-                    className="location-input"
-                    value={dropQuery}
-                    onChange={(e) => {
-                      setDropQuery(e.target.value);
-                      setDropCoords(null);
-                      searchPlaces(e.target.value, setDropSuggestions);
-                    }}
-                    placeholder="Enter Drop Location"
-                  />
+                  <div className="looking-progress-track">
+                    <div
+                      className="looking-progress-fill"
+                      style={{ width: `${Math.max(8, Math.round(((90 - searchingSecondsLeft) / 90) * 100))}%` }}
+                    />
+                  </div>
+                  <div style={{ fontSize: 12.5, fontWeight: 700, color: '#64748b', marginBottom: 14 }}>
+                    Contacting verified Captains nearby • {searchingSecondsLeft}s left • ₹{activeRide.final_fare} ({String(activeRide.payment_method || 'cash').toUpperCase()})
+                  </div>
+
+                  <div className="rapido-route-card" style={{ textAlign: 'left' }}>
+                    <div className="rapido-route-row">
+                      <span className="rapido-dot-pickup" />
+                      <span style={{ fontSize: 13, fontWeight: 700 }}>{activeRide.pickup_name}</span>
+                    </div>
+                    <div className="rapido-route-row">
+                      <span className="rapido-dot-drop" />
+                      <span style={{ fontSize: 13, fontWeight: 700 }}>{activeRide.drop_name}</span>
+                    </div>
+                  </div>
+
+                  <button type="button" className="cancel-outline-btn" onClick={handleCancelRide}>
+                    Cancel ride
+                  </button>
                 </div>
-                {dropSuggestions.length > 0 && (
-                  <div className="suggestions-box">
-                    {dropSuggestions.map((s, idx) => (
+              )}
+
+              {/* Search Timeout Retry / Cancel Prompt */}
+              {!activeRide && !pendingPaymentRide && searchTimeoutPrompt && (
+                <div className="looking-shell">
+                  <AlertTriangle size={44} color="#ea580c" style={{ marginBottom: 10 }} />
+                  <h3 style={{ fontSize: 20, fontWeight: 900, marginBottom: 8 }}>{searchTimeoutPrompt.title}</h3>
+                  <p style={{ fontSize: 14, color: '#4b5563', marginBottom: 18 }}>{searchTimeoutPrompt.reason}</p>
+                  <div style={{ display: 'flex', gap: 10 }}>
+                    <button
+                      type="button"
+                      className="cancel-outline-btn"
+                      onClick={() => {
+                        setSearchTimeoutPrompt(null);
+                        setWebStep('book');
+                      }}
+                    >
+                      Change Vehicle
+                    </button>
+                    <button
+                      type="button"
+                      className="btn-yellow-block"
+                      onClick={() => {
+                        setSearchTimeoutPrompt(null);
+                        handleBookRideClick();
+                      }}
+                    >
+                      Retry Ride
+                    </button>
+                  </div>
+                </div>
+              )}
+
+              {/* Step 4: Captain Arriving / Active Trip / Completed Unpaid Payment / Rating */}
+              {(activeRide && activeRide.status !== 'searching') || pendingPaymentRide ? (() => {
+                const ride = activeRide || pendingPaymentRide;
+                const isCompletedPending = ride.status === 'completed';
+                const pinValue =
+                  ride.status === 'started' && ride.drop_otp
+                    ? String(ride.drop_otp)
+                    : String(ride.otp || '0000');
+                const pinDigits = pinValue.padEnd(4, '0').slice(0, 4).split('');
+                const capName = ride.captains?.profiles?.full_name || 'GoTurant Captain';
+                const capPhone = ride.captains?.profiles?.phone || '';
+                const capLat = Number(ride.captains?.current_lat);
+                const capLng = Number(ride.captains?.current_lng);
+                const etaMins =
+                  Number.isFinite(capLat) && Number.isFinite(capLng) && capLat !== 0
+                    ? Math.max(1, Math.round(haversineKm({ lat: capLat, lng: capLng }, { lat: Number(ride.pickup_lat), lng: Number(ride.pickup_lng) }) * 3))
+                    : 2;
+
+                return (
+                  <div style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
+                    {paymentBanner && (
                       <div
-                        key={idx}
-                        className="suggestion-row"
-                        onClick={() => {
-                          setDropQuery(s.name);
-                          setDropCoords({ lat: s.lat, lng: s.lng });
-                          setDropSuggestions([]);
+                        style={{
+                          display: 'flex',
+                          alignItems: 'center',
+                          justifyContent: 'space-between',
+                          gap: 10,
+                          padding: '10px 12px',
+                          borderRadius: 12,
+                          fontSize: 12.5,
+                          fontWeight: 800,
+                          background: paymentBanner.ok ? '#dcfce7' : '#fef3c7',
+                          color: paymentBanner.ok ? '#166534' : '#92400e',
+                          border: `1px solid ${paymentBanner.ok ? '#16a34a' : '#f59e0b'}`,
                         }}
                       >
-                        <strong>{s.name}</strong> <span style={{ color: '#6b7280' }}>{s.area}</span>
-                        {s.distKm > 80 && (
-                          <span style={{ marginLeft: 6, fontSize: 11, color: '#dc2626', fontWeight: 800 }}>
-                            <AlertTriangle size={11} style={{ verticalAlign: 'middle' }} /> {s.distKm} km away!
+                        <span>{paymentBanner.text}</span>
+                        <button type="button" onClick={() => setPaymentBanner(null)} style={{ background: 'none', border: 'none', cursor: 'pointer' }}>
+                          <X size={15} />
+                        </button>
+                      </div>
+                    )}
+
+                    {/* Top Trip Bar + SOS Pill */}
+                    <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
+                      <span style={{ fontWeight: 900, fontSize: 13, color: '#1b4388' }}>
+                        {isCompletedPending ? 'COMPLETED • PAYMENT PENDING' : `${ride.status.toUpperCase()} • ${ride.ride_code}`}
+                      </span>
+                      <button type="button" className="sos-pill-btn" onClick={() => handleWebSos(ride)}>
+                        <ShieldAlert size={15} /> SOS
+                      </button>
+                    </div>
+                    {sosNotice && (
+                      <div style={{ background: '#fef2f2', border: '1px solid #dc2626', color: '#991b1b', borderRadius: 12, padding: '10px 12px', fontSize: 12.5, fontWeight: 800 }}>
+                        {sosNotice}
+                      </div>
+                    )}
+
+                    {/* Status + Track Ride Toggle */}
+                    <div className="rapido-route-card" style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 12, marginBottom: 0 }}>
+                      <div>
+                        <div style={{ fontSize: 19, fontWeight: 900, color: '#111827', lineHeight: 1.25 }}>
+                          {isCompletedPending
+                            ? `Ride Finished • Fare ₹${ride.final_fare}`
+                            : ride.status === 'started'
+                              ? `Trip in progress • ₹${ride.final_fare}`
+                              : ride.status === 'arriving'
+                                ? 'Captain has reached Pickup Point!'
+                                : `Your captain is arriving in ${etaMins} mins`}
+                        </div>
+                        <div style={{ fontSize: 12, color: '#6b7280', marginTop: 4 }}>
+                          {ride.distance_km} km • {String(ride.payment_method || 'cash').toUpperCase()}
+                        </div>
+                      </div>
+                      <button
+                        type="button"
+                        onClick={() => setShowActiveMap((v) => !v)}
+                        style={{
+                          background: '#eff6ff',
+                          border: '1.5px solid #bfdbfe',
+                          borderRadius: 14,
+                          padding: '8px 10px',
+                          cursor: 'pointer',
+                          textAlign: 'center',
+                          flexShrink: 0,
+                        }}
+                      >
+                        <MapPin size={20} color="#2563eb" style={{ display: 'block', margin: '0 auto 2px' }} />
+                        <span style={{ fontSize: 11, fontWeight: 800, color: '#1d4ed8' }}>
+                          {showActiveMap ? 'Hide map' : 'Track ride'}
+                        </span>
+                      </button>
+                    </div>
+
+                    {showActiveMap && (
+                      <WebLiveMap
+                        pickupCoords={pickupCoords}
+                        dropCoords={dropCoords}
+                        pickupLabel={pickupQuery}
+                        dropLabel={dropQuery}
+                        freeCaptains={freeCaptains}
+                        activeRide={ride}
+                        distanceKm={Number(ride.distance_km || distanceKm)}
+                        height={240}
+                        onPickMapPoint={handlePickMapPoint}
+                      />
+                    )}
+
+                    {/* Confirm Acceptance Banner if needed */}
+                    {ride.status === 'accepted' && !ride.passenger_confirmed && (
+                      <div style={{ background: '#fffbeb', border: '2px solid #ffca20', borderRadius: 16, padding: 14, display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 10 }}>
+                        <div>
+                          <div style={{ fontWeight: 900, fontSize: 14 }}>Captain Assigned!</div>
+                          <div style={{ fontSize: 12, color: '#4b5563' }}>Confirm ride to share OTP &amp; lock Captain.</div>
+                        </div>
+                        <button
+                          type="button"
+                          onClick={handleConfirmAcceptedRide}
+                          style={{ background: '#16a34a', color: '#fff', border: 'none', borderRadius: 12, padding: '10px 16px', fontWeight: 800, cursor: 'pointer' }}
+                        >
+                          Confirm Ride
+                        </button>
+                      </div>
+                    )}
+
+                    {/* 4-Box PIN Card (Start Ride PIN or Smart Drop PIN) */}
+                    {!isCompletedPending && (
+                      <div className="rapido-route-card" style={{ marginBottom: 0 }}>
+                        <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 10 }}>
+                          <span style={{ fontSize: 14, fontWeight: 700, color: '#4b5563' }}>
+                            {ride.status === 'started' ? 'Smart Drop PIN' : 'Start ride with PIN'}
                           </span>
+                          <div className="pin-digit-row">
+                            {pinDigits.map((d, idx) => (
+                              <span key={idx} className="pin-digit-box">{d}</span>
+                            ))}
+                          </div>
+                        </div>
+
+                        {ride.captains && (
+                          <div style={{ marginTop: 14, paddingTop: 14, borderTop: '1px solid #f1f5f9', display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 12 }}>
+                            <div>
+                              <div style={{ fontSize: 18, fontWeight: 900, color: '#111827' }}>
+                                {ride.captains.vehicle_number || 'Verified Vehicle'}
+                              </div>
+                              <div style={{ fontSize: 12.5, fontWeight: 700, color: '#6b7280', marginTop: 2 }}>
+                                {ride.captains.vehicle_model || ''} • {ride.captains.captain_code}
+                              </div>
+                              <div style={{ fontSize: 13.5, fontWeight: 800, color: '#1f2937', marginTop: 4 }}>
+                                {capName}
+                              </div>
+                              {capPhone && (
+                                <a
+                                  href={`tel:${capPhone}`}
+                                  style={{
+                                    display: 'inline-flex',
+                                    alignItems: 'center',
+                                    gap: 6,
+                                    marginTop: 10,
+                                    padding: '8px 14px',
+                                    borderRadius: 999,
+                                    border: '1px solid #cbd5e1',
+                                    background: '#ffffff',
+                                    color: '#111827',
+                                    fontWeight: 800,
+                                    fontSize: 13,
+                                    textDecoration: 'none',
+                                  }}
+                                >
+                                  <Phone size={14} /> Call Captain
+                                </a>
+                              )}
+                            </div>
+
+                            <div style={{ textAlign: 'center', flexShrink: 0 }}>
+                              {ride.captains.profile_photo_url ? (
+                                <img
+                                  src={ride.captains.profile_photo_url}
+                                  alt={capName}
+                                  style={{ width: 64, height: 64, borderRadius: '50%', objectFit: 'cover', border: '2px solid #e2e8f0' }}
+                                />
+                              ) : (
+                                <div style={{ width: 64, height: 64, borderRadius: '50%', background: '#fef3c7', display: 'flex', alignItems: 'center', justifyContent: 'center', border: '2px solid #ffca20' }}>
+                                  <User size={28} color="#111827" />
+                                </div>
+                              )}
+                              <div style={{ marginTop: 4, display: 'inline-flex', alignItems: 'center', gap: 3, background: '#fff', border: '1px solid #e5e7eb', borderRadius: 99, padding: '2px 8px', fontSize: 12, fontWeight: 800 }}>
+                                {Number(ride.captains.rating || 4.8).toFixed(1)} <Star size={12} fill="#ffca20" color="#ca8a04" />
+                              </div>
+                            </div>
+                          </div>
                         )}
                       </div>
+                    )}
+
+                    {/* Online Payment Block (After Accept or After Completion if unpaid!) */}
+                    {ride.payment_method === 'upi' && ride.payment_status === 'paid' && (
+                      <div style={{ padding: 12, borderRadius: 14, background: '#dcfce7', color: '#166534', fontWeight: 800, fontSize: 13.5, textAlign: 'center' }}>
+                        <CheckCircle2 size={16} style={{ verticalAlign: 'middle', marginRight: 6 }} />
+                        Paid Online Verified (₹{ride.final_fare})
+                      </div>
+                    )}
+                    {ride.payment_method === 'upi' && ride.payment_status !== 'paid' && (
+                      <div className="rapido-route-card" style={{ borderColor: '#86efac', background: '#f0fdf4', marginBottom: 0 }}>
+                        <div style={{ fontWeight: 900, fontSize: 14, color: '#166534', marginBottom: 8 }}>
+                          {isCompletedPending ? `Complete Online Payment (₹${ride.final_fare})` : `Pay Online via PayU (₹${ride.final_fare})`}
+                        </div>
+                        <div style={{ display: 'flex', gap: 8 }}>
+                          <button
+                            type="button"
+                            disabled={paymentBusy}
+                            onClick={() =>
+                              launchWebPayment({
+                                amount: ride.final_fare,
+                                purpose: ride.booking_type === 'parcel' ? 'parcel_payment' : 'ride_payment',
+                                rideId: ride.id,
+                              })
+                            }
+                            style={{ flex: 2, padding: 12, borderRadius: 12, border: 'none', background: '#16a34a', color: '#fff', fontWeight: 800, cursor: 'pointer' }}
+                          >
+                            {paymentBusy ? 'Opening Checkout...' : `Pay ₹${ride.final_fare} Online`}
+                          </button>
+                          <button
+                            type="button"
+                            disabled={paymentBusy}
+                            onClick={() => verifyWebPaymentOrder('', ride.id)}
+                            style={{ flex: 1, padding: 12, borderRadius: 12, border: '1px solid #cbd5e1', background: '#fff', color: '#111827', fontWeight: 800, cursor: 'pointer', fontSize: 12 }}
+                          >
+                            <RefreshCw size={12} style={{ verticalAlign: 'middle', marginRight: 4 }} />
+                            Verify
+                          </button>
+                        </div>
+                      </div>
+                    )}
+
+                    {/* Pickup & Drop Card + Share Link */}
+                    <div className="rapido-route-card" style={{ marginBottom: 0 }}>
+                      <div className="rapido-route-row">
+                        <span className="rapido-dot-pickup" />
+                        <div>
+                          <div style={{ fontSize: 11, fontWeight: 800, color: '#16a34a' }}>Pickup</div>
+                          <div style={{ fontSize: 13.5, fontWeight: 700 }}>{ride.pickup_name}</div>
+                        </div>
+                      </div>
+                      <div className="rapido-route-row" style={{ marginTop: 6 }}>
+                        <span className="rapido-dot-drop" />
+                        <div>
+                          <div style={{ fontSize: 11, fontWeight: 800, color: '#dc2626' }}>Drop</div>
+                          <div style={{ fontSize: 13.5, fontWeight: 700 }}>{ride.drop_name}</div>
+                        </div>
+                      </div>
+                      {!isCompletedPending && (
+                        <button
+                          type="button"
+                          onClick={() => handleCopyShareLink(ride)}
+                          style={{
+                            width: '100%',
+                            marginTop: 12,
+                            padding: '10px 12px',
+                            borderRadius: 12,
+                            border: '1px solid #bfdbfe',
+                            background: '#eff6ff',
+                            color: '#1d4ed8',
+                            fontWeight: 800,
+                            fontSize: 13,
+                            cursor: 'pointer',
+                            display: 'flex',
+                            alignItems: 'center',
+                            justifyContent: 'center',
+                            gap: 8,
+                          }}
+                        >
+                          {copyDone ? <Check size={15} /> : <Copy size={15} />}
+                          {copyDone ? 'Tracking link copied!' : 'Copy ride tracking link and share'}
+                        </button>
+                      )}
+                    </div>
+
+                    {isCompletedPending ? (
+                      <div className="rapido-route-card" style={{ marginBottom: 0 }}>
+                        <div style={{ fontWeight: 900, fontSize: 14, marginBottom: 8 }}>Rate Captain</div>
+                        <div style={{ display: 'flex', gap: 6, marginBottom: 8 }}>
+                          {[1, 2, 3, 4, 5].map((s) => (
+                            <button key={s} type="button" onClick={() => setRideStars(s)} style={{ background: 'none', border: 'none', cursor: 'pointer' }}>
+                              <Star size={24} fill={s <= rideStars ? '#ffca20' : 'none'} color={s <= rideStars ? '#ca8a04' : '#cbd5e1'} />
+                            </button>
+                          ))}
+                        </div>
+                        <input
+                          className="input-std"
+                          placeholder="Optional feedback..."
+                          value={rideReview}
+                          onChange={(e) => setRideReview(e.target.value)}
+                          style={{ marginBottom: 10 }}
+                        />
+                        <div style={{ display: 'flex', gap: 8 }}>
+                          <button
+                            type="button"
+                            className="btn-yellow-block"
+                            disabled={ratingBusy}
+                            onClick={() => handleSubmitRideRating(ride)}
+                            style={{ flex: 2, padding: 11 }}
+                          >
+                            {ratingBusy ? 'Submitting...' : 'Submit Rating'}
+                          </button>
+                          <button
+                            type="button"
+                            className="cancel-outline-btn"
+                            onClick={() => {
+                              setPendingPaymentRide(null);
+                              setWebStep('hero');
+                            }}
+                            style={{ flex: 1, color: '#111827', padding: 11 }}
+                          >
+                            Home
+                          </button>
+                        </div>
+                      </div>
+                    ) : (
+                      ride.status !== 'started' && (
+                        <button type="button" className="cancel-outline-btn" onClick={handleCancelRide}>
+                          Cancel Ride
+                        </button>
+                      )
+                    )}
+                  </div>
+                );
+              })() : justCompletedRide && !activeRide && !pendingPaymentRide ? (
+                /* Completed Paid Ride Quick Rating Card */
+                <div className="looking-shell" style={{ textAlign: 'left', padding: 22 }}>
+                  <div style={{ display: 'flex', alignItems: 'center', gap: 8, marginBottom: 8 }}>
+                    <CheckCircle2 size={24} color="#16a34a" />
+                    <strong style={{ fontSize: 18 }}>Ride Completed • ₹{justCompletedRide.final_fare}</strong>
+                  </div>
+                  <div style={{ fontSize: 13, color: '#4b5563', marginBottom: 12 }}>
+                    {justCompletedRide.pickup_name} → {justCompletedRide.drop_name}
+                  </div>
+                  <div style={{ fontWeight: 800, fontSize: 13.5, marginBottom: 6 }}>
+                    Rate {justCompletedRide.captains?.profiles?.full_name || 'Captain'}
+                  </div>
+                  <div style={{ display: 'flex', gap: 6, marginBottom: 8 }}>
+                    {[1, 2, 3, 4, 5].map((s) => (
+                      <button key={s} type="button" onClick={() => setRideStars(s)} style={{ background: 'none', border: 'none', cursor: 'pointer' }}>
+                        <Star size={26} fill={s <= rideStars ? '#ffca20' : 'none'} color={s <= rideStars ? '#ca8a04' : '#cbd5e1'} />
+                      </button>
                     ))}
                   </div>
-                )}
-
-                {/* Vehicle Quick Picker with Distance Cap & Radius Checks */}
-                <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap', marginBottom: 10 }}>
-                  {SERVICES_META.filter((v) =>
-                    bookingType === 'parcel'
-                      ? !['cab', 'cab_non_ac', 'cab_suv'].includes(v.key)
-                      : true
-                  ).map((v) => {
-                    const fare = estimateFare(v.key);
-                    const allowed = isVehicleDistanceAllowed(v.key);
-                    const nearby = countNearbyFreeCaptains(v.key);
-                    const selected = vehicleCat === v.key;
-                    return (
-                      <button
-                        key={v.key}
-                        type="button"
-                        onClick={() => setVehicleCat(v.key)}
-                        style={{
-                          padding: '8px 12px',
-                          borderRadius: 12,
-                          border: selected ? '2px solid #111827' : '1px solid #e2e8f0',
-                          background: !allowed ? '#f3f4f6' : selected ? '#fef9c3' : '#ffffff',
-                          opacity: allowed ? 1 : 0.65,
-                          fontWeight: 800,
-                          fontSize: 12,
-                          cursor: 'pointer',
-                        }}
-                      >
-                        {v.title}{' '}
-                        {fare > 0 && isServiceAvailableNearby ? `• ₹${fare}` : ''}{' '}
-                        {!allowed
-                          ? '(Long trip — Cab)'
-                          : nearby > 0
-                            ? `(Captain Available • ${nearby})`
-                            : '(No Available Captain)'}
-                      </button>
-                    );
-                  })}
-                  <select
-                    value={profile?.cod_blocked && payMethod === 'cash' ? 'upi' : payMethod}
-                    onChange={(e) => setPayMethod(e.target.value)}
-                    style={{ padding: '8px 10px', borderRadius: 12, border: '1px solid #e2e8f0', fontWeight: 700, fontSize: 12, background: '#fff' }}
-                  >
-                    <option value="cash" disabled={Boolean(profile?.cod_blocked)}>
-                      {profile?.cod_blocked ? 'Cash (COD Blocked)' : 'Cash'}
-                    </option>
-                    <option value="upi">UPI / Gateway</option>
-                    <option value="wallet">Wallet</option>
-                  </select>
-                </div>
-
-                {/* Pickup Landmark + Optional Schedule */}
-                <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap', marginBottom: 10 }}>
                   <input
                     className="input-std"
-                    style={{ flex: 2, minWidth: 160, marginTop: 0 }}
-                    placeholder="Pickup Landmark Note (e.g. Gate 2 / SBI ATM)"
-                    value={pickupLandmark}
-                    onChange={(e) => setPickupLandmark(e.target.value)}
+                    placeholder="Optional feedback..."
+                    value={rideReview}
+                    onChange={(e) => setRideReview(e.target.value)}
+                    style={{ marginBottom: 10 }}
                   />
-                  <button
-                    type="button"
-                    onClick={() => setIsScheduled(!isScheduled)}
-                    style={{
-                      padding: '8px 12px',
-                      borderRadius: 12,
-                      border: '1px solid #cbd5e1',
-                      background: isScheduled ? '#fef9c3' : '#fff',
-                      fontWeight: 700,
-                      fontSize: 12,
-                      cursor: 'pointer',
-                    }}
-                  >
-                    <Clock size={13} style={{ verticalAlign: 'middle', marginRight: 4 }} />
-                    {isScheduled ? 'Scheduled' : 'Ride Now'}
+                  <div style={{ display: 'flex', gap: 8 }}>
+                    <button
+                      type="button"
+                      className="btn-yellow-block"
+                      disabled={ratingBusy}
+                      onClick={() => handleSubmitRideRating(justCompletedRide)}
+                      style={{ flex: 2, padding: 12 }}
+                    >
+                      {ratingBusy ? 'Submitting...' : 'Submit Rating'}
+                    </button>
+                    <button
+                      type="button"
+                      className="cancel-outline-btn"
+                      onClick={() => {
+                        setJustCompletedRide(null);
+                        setWebStep('hero');
+                      }}
+                      style={{ flex: 1, color: '#111827', padding: 12 }}
+                    >
+                      Book Another
+                    </button>
+                  </div>
+                </div>
+              ) : (
+                /* Step 2: Rapido Route + Interactive Map + Unified Vehicle & Parcel List (Screenshots 6 & 10) */
+                <div>
+                  <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', marginBottom: 10 }}>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setStatusMsg('');
+                        setWebStep('hero');
+                      }}
+                      style={{ display: 'inline-flex', alignItems: 'center', gap: 6, background: 'none', border: 'none', fontWeight: 800, fontSize: 15, cursor: 'pointer', color: '#111827' }}
+                    >
+                      <ArrowLeft size={20} /> Back
+                    </button>
+                    {profile ? (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setStatusMsg('');
+                          setWalletModalOpen(true);
+                        }}
+                        style={{ display: 'inline-flex', alignItems: 'center', gap: 5, background: '#dcfce7', color: '#166534', border: '1px solid #86efac', borderRadius: 999, padding: '4px 10px', fontSize: 12, fontWeight: 800, cursor: 'pointer' }}
+                      >
+                        <Wallet size={12} /> ₹{profile.wallet_balance || 0}
+                      </button>
+                    ) : (
+                      <button
+                        type="button"
+                        onClick={() => setAuthModalOpen(true)}
+                        style={{ background: 'none', border: 'none', color: '#1b4388', fontWeight: 800, fontSize: 13, cursor: 'pointer', textDecoration: 'underline' }}
+                      >
+                        Sign in with Google
+                      </button>
+                    )}
+                  </div>
+
+                  {/* Pickup + Drop Connected Card */}
+                  <div className="rapido-route-card">
+                    <div className="rapido-route-row">
+                      <span className="rapido-dot-pickup" />
+                      <input
+                        className="location-input"
+                        style={{ padding: '6px 0', fontSize: 13.5 }}
+                        value={pickupQuery}
+                        onChange={(e) => {
+                          setPickupQuery(e.target.value);
+                          searchPlaces(e.target.value, setPickupSuggestions);
+                        }}
+                        placeholder="Pickup Location"
+                      />
+                      <button type="button" onClick={detectGps} title="Current GPS" style={{ background: '#f1f5f9', border: 'none', borderRadius: 8, padding: 6, cursor: 'pointer' }}>
+                        <Crosshair size={14} color="#16a34a" />
+                      </button>
+                    </div>
+                    {pickupSuggestions.length > 0 && (
+                      <div className="suggestions-box" style={{ marginTop: 4 }}>
+                        {pickupSuggestions.map((s, idx) => (
+                          <div
+                            key={idx}
+                            className="suggestion-row"
+                            onClick={() => {
+                              setPickupQuery(s.name);
+                              setPickupCoords({ lat: s.lat, lng: s.lng });
+                              setPickupSuggestions([]);
+                            }}
+                          >
+                            <strong>{s.name}</strong> <span style={{ color: '#6b7280' }}>{s.area}</span>
+                          </div>
+                        ))}
+                      </div>
+                    )}
+                    <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+                      <div style={{ flex: 1, height: 1, background: '#f1f5f9' }} />
+                      {dropCoords && (
+                        <button
+                          type="button"
+                          onClick={handleSwapLocations}
+                          title="Swap Pickup and Drop"
+                          style={{ background: '#f8fafc', border: '1px solid #e2e8f0', borderRadius: 99, padding: '3px 8px', fontSize: 11, fontWeight: 700, cursor: 'pointer', display: 'inline-flex', alignItems: 'center', gap: 4 }}
+                        >
+                          <ArrowUpDown size={11} /> Swap
+                        </button>
+                      )}
+                    </div>
+                    <div className="rapido-route-row">
+                      <span className="rapido-dot-drop" />
+                      <input
+                        className="location-input"
+                        style={{ padding: '6px 0', fontSize: 13.5 }}
+                        value={dropQuery}
+                        onChange={(e) => {
+                          setDropQuery(e.target.value);
+                          setDropCoords(null);
+                          searchPlaces(e.target.value, setDropSuggestions);
+                        }}
+                        placeholder="Enter Drop Location"
+                      />
+                    </div>
+                    {dropSuggestions.length > 0 && (
+                      <div className="suggestions-box" style={{ marginTop: 4 }}>
+                        {dropSuggestions.map((s, idx) => (
+                          <div
+                            key={idx}
+                            className="suggestion-row"
+                            onClick={() => {
+                              setDropQuery(s.name);
+                              setDropCoords({ lat: s.lat, lng: s.lng });
+                              setDropSuggestions([]);
+                            }}
+                          >
+                            <strong>{s.name}</strong> <span style={{ color: '#6b7280' }}>{s.area}</span>
+                            {s.distKm > 80 && (
+                              <span style={{ marginLeft: 6, fontSize: 11, color: '#dc2626', fontWeight: 800 }}>
+                                • {s.distKm} km
+                              </span>
+                            )}
+                          </div>
+                        ))}
+                      </div>
+                    )}
+                  </div>
+
+                  {/* Interactive Map */}
+                  <WebLiveMap
+                    pickupCoords={pickupCoords}
+                    dropCoords={dropCoords}
+                    pickupLabel={pickupQuery}
+                    dropLabel={dropQuery}
+                    freeCaptains={freeCaptains}
+                    activeRide={null}
+                    distanceKm={distanceKm}
+                    height={235}
+                    onPickMapPoint={handlePickMapPoint}
+                  />
+
+                  {/* Unified Vertical List: All 6 GoTurant Vehicles + Parcel (Upfront Fares Always Visible!) */}
+                  <div className="rapido-vehicle-list">
+                    {SERVICES_META.map((v) => {
+                      const fare = dropCoords ? estimateFare(v.key, false) : 0;
+                      const allowed = isVehicleDistanceAllowed(v.key);
+                      const nearby = countNearbyFreeCaptains(v.key);
+                      const selected = bookingType === 'ride' && vehicleCat === v.key;
+                      return (
+                        <button
+                          key={v.key}
+                          type="button"
+                          className={`rapido-vehicle-item ${selected ? 'selected' : ''}`}
+                          style={{ opacity: allowed ? 1 : 0.65 }}
+                          onClick={() => {
+                            setBookingType('ride');
+                            setVehicleCat(v.key);
+                          }}
+                        >
+                          <div style={{ display: 'flex', alignItems: 'center', gap: 12, flex: 1 }}>
+                            <img src={v.img} alt={v.title} style={{ width: 52, height: 38, objectFit: 'contain' }} />
+                            <div>
+                              <div style={{ fontWeight: 900, fontSize: 15, color: '#111827' }}>
+                                {v.title}{' '}
+                                <span style={{ fontSize: 11.5, fontWeight: 700, color: nearby > 0 ? '#16a34a' : '#6b7280', marginLeft: 4 }}>
+                                  • {nearby > 0 ? `${nearby} available` : 'No Available Captain'}
+                                </span>
+                              </div>
+                              <div style={{ fontSize: 12, color: allowed ? '#6b7280' : '#dc2626', fontWeight: allowed ? 500 : 700 }}>
+                                {!allowed ? 'Long trip — Choose Cab AC / SUV' : v.subtitle}
+                              </div>
+                            </div>
+                          </div>
+                          <div style={{ fontWeight: 900, fontSize: 17, color: '#111827', whiteSpace: 'nowrap' }}>
+                            {dropCoords ? (allowed ? `₹${fare}` : '--') : ''}
+                          </div>
+                        </button>
+                      );
+                    })}
+
+                    {/* Parcel Row inside Unified Booking List */}
+                    {(() => {
+                      const pFare = dropCoords ? estimateFare(parcelVehCat, true) : 0;
+                      const pFree = ['bike', 'auto', 'e_rickshaw'].reduce(
+                        (s, k) => s + countNearbyFreeCaptains(k),
+                        0
+                      );
+                      const pSel = bookingType === 'parcel';
+                      return (
+                        <button
+                          type="button"
+                          className={`rapido-vehicle-item ${pSel ? 'selected' : ''}`}
+                          onClick={() => setBookingType('parcel')}
+                        >
+                          <div style={{ display: 'flex', alignItems: 'center', gap: 12, flex: 1 }}>
+                            <img src={PARCEL_SERVICE_META.img} alt="Parcel" style={{ width: 52, height: 38, objectFit: 'contain' }} />
+                            <div>
+                              <div style={{ fontWeight: 900, fontSize: 15, color: '#111827' }}>
+                                Parcel ({SERVICES_META.find((m) => m.key === parcelVehCat)?.title || 'Bike'}){' '}
+                                <span style={{ fontSize: 11.5, fontWeight: 700, color: pFree > 0 ? '#16a34a' : '#6b7280', marginLeft: 4 }}>
+                                  • {pFree > 0 ? `${pFree} available` : 'Check nearby'}
+                                </span>
+                              </div>
+                              <div style={{ fontSize: 12, color: '#6b7280' }}>Fast insured packet delivery</div>
+                            </div>
+                          </div>
+                          <div style={{ fontWeight: 900, fontSize: 17, color: '#111827', whiteSpace: 'nowrap' }}>
+                            {dropCoords ? `₹${pFare}` : ''}
+                          </div>
+                        </button>
+                      );
+                    })()}
+                  </div>
+
+                  {bookingType === 'parcel' && (
+                    <div style={{ background: '#ffffff', border: '1.5px solid #cbd5e1', borderRadius: 14, padding: 12, marginBottom: 10, fontSize: 12 }}>
+                      <div style={{ display: 'flex', gap: 6, marginBottom: 8 }}>
+                        {['bike', 'auto', 'e_rickshaw'].map((pk) => (
+                          <button
+                            key={pk}
+                            type="button"
+                            onClick={() => setParcelVehCat(pk)}
+                            style={{
+                              flex: 1,
+                              padding: '6px 8px',
+                              borderRadius: 10,
+                              border: parcelVehCat === pk ? '2px solid #111827' : '1px solid #cbd5e1',
+                              background: parcelVehCat === pk ? '#fef9c3' : '#fff',
+                              fontWeight: 800,
+                              cursor: 'pointer',
+                              fontSize: 11.5,
+                            }}
+                          >
+                            {pk === 'bike' ? 'Bike (≤5kg)' : pk === 'auto' ? 'Auto (≤25kg)' : 'E-Rick (≤50kg)'}
+                          </button>
+                        ))}
+                      </div>
+                      <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 8 }}>
+                        <input className="input-std" placeholder="Receiver Name *" value={receiverName} onChange={(e) => setReceiverName(e.target.value)} />
+                        <input className="input-std" placeholder="Receiver Mobile *" value={receiverPhone} onChange={(e) => setReceiverPhone(e.target.value)} />
+                        <input className="input-std" type="number" min="1" max="50" placeholder="Weight (kg)" value={parcelWeight} onChange={(e) => setParcelWeight(e.target.value)} />
+                        <select className="input-std" value={parcelPayer} onChange={(e) => setParcelPayer(e.target.value)}>
+                          <option value="sender">Sender Pays</option>
+                          <option value="receiver">Receiver Pays</option>
+                        </select>
+                      </div>
+                      <input className="input-std" style={{ marginTop: 8 }} placeholder="Packet Note (e.g. Clothes / Documents)" value={parcelDesc} onChange={(e) => setParcelDesc(e.target.value)} />
+                      <label style={{ display: 'flex', alignItems: 'center', gap: 6, marginTop: 8, fontWeight: 700 }}>
+                        <input type="checkbox" checked={parcelSafeAck} onChange={(e) => setParcelSafeAck(e.target.checked)} />
+                        Confirm parcel contains NO illegal, cash, or hazardous items.
+                      </label>
+                    </div>
+                  )}
+
+                  {/* Optional Landmark & Schedule toggle */}
+                  <div style={{ marginBottom: 10 }}>
+                    <button
+                      type="button"
+                      onClick={() => setShowExtrasRow((v) => !v)}
+                      style={{ background: 'none', border: 'none', fontSize: 12.5, fontWeight: 700, color: '#4b5563', cursor: 'pointer', textDecoration: 'underline' }}
+                    >
+                      {showExtrasRow ? 'Hide Landmark / Schedule' : '+ Add Pickup Landmark or Schedule Ride'}
+                    </button>
+                    {showExtrasRow && (
+                      <div style={{ marginTop: 8, display: 'flex', gap: 8, flexWrap: 'wrap' }}>
+                        <input
+                          className="input-std"
+                          style={{ flex: 2, minWidth: 160, marginTop: 0 }}
+                          placeholder="Pickup Landmark Note (e.g. Gate 2)"
+                          value={pickupLandmark}
+                          onChange={(e) => setPickupLandmark(e.target.value)}
+                        />
+                        <button
+                          type="button"
+                          onClick={() => setIsScheduled(!isScheduled)}
+                          style={{ padding: '8px 12px', borderRadius: 12, border: '1px solid #cbd5e1', background: isScheduled ? '#fef9c3' : '#fff', fontWeight: 700, fontSize: 12, cursor: 'pointer' }}
+                        >
+                          <Clock size={13} style={{ verticalAlign: 'middle', marginRight: 4 }} />
+                          {isScheduled ? 'Scheduled' : 'Ride Now'}
+                        </button>
+                        {isScheduled && (
+                          <input
+                            type="datetime-local"
+                            className="input-std"
+                            value={scheduledAt}
+                            onChange={(e) => setScheduledAt(e.target.value)}
+                          />
+                        )}
+                      </div>
+                    )}
+                  </div>
+
+                  {activeRegionBan && (
+                    <div style={{ display: 'flex', alignItems: 'center', gap: 10, background: '#fef2f2', border: '1px solid #dc2626', borderRadius: 12, padding: '10px 12px', marginBottom: 10, color: '#991b1b', fontSize: 12, fontWeight: 800 }}>
+                      <AlertTriangle size={18} color="#dc2626" style={{ flexShrink: 0 }} />
+                      <span>Service Restricted in Area: {activeRegionBan}</span>
+                    </div>
+                  )}
+
+                  {statusMsg && (
+                    <p style={{ fontSize: 13, fontWeight: 700, color: '#dc2626', marginBottom: 8 }}>{statusMsg}</p>
+                  )}
+
+                  {/* Payment Row + Primary Book Button (Exact Rapido Screenshot 6 Footer) */}
+                  <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', marginBottom: 10 }}>
+                    <span style={{ fontSize: 13.5, fontWeight: 700, color: '#111827', display: 'flex', alignItems: 'center', gap: 6 }}>
+                      <Wallet size={16} /> Payment via
+                    </span>
+                    <select
+                      value={profile?.cod_blocked && payMethod === 'cash' ? 'upi' : payMethod}
+                      onChange={(e) => setPayMethod(e.target.value)}
+                      style={{ padding: '7px 12px', borderRadius: 10, border: '1px solid #cbd5e1', fontWeight: 800, fontSize: 13, background: '#fff' }}
+                    >
+                      <option value="cash" disabled={Boolean(profile?.cod_blocked)}>
+                        {profile?.cod_blocked ? 'Cash (COD Blocked)' : 'Cash'}
+                      </option>
+                      <option value="upi">UPI / Online Checkout</option>
+                      <option value="wallet">GoTurant Wallet</option>
+                    </select>
+                  </div>
+
+                  <button type="button" className="btn-yellow-block" onClick={handleBookRideClick}>
+                    {dropCoords
+                      ? `Book ${bookingType === 'parcel' ? 'Parcel' : selectedMeta.title} • ₹${chosenFare}`
+                      : `Book ${bookingType === 'parcel' ? 'Parcel' : selectedMeta.title}`}
                   </button>
                 </div>
-                {isScheduled && (
-                  <input
-                    type="datetime-local"
-                    className="input-std"
-                    style={{ marginBottom: 10 }}
-                    value={scheduledAt}
-                    onChange={(e) => setScheduledAt(e.target.value)}
-                  />
-                )}
-
-                {bookingType === 'parcel' && (
-                  <div style={{ background: '#f8fafc', border: '1px solid #cbd5e1', borderRadius: 12, padding: 10, marginBottom: 10, fontSize: 12 }}>
-                    <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 8 }}>
-                      <input className="input-std" placeholder="Receiver Name *" value={receiverName} onChange={(e) => setReceiverName(e.target.value)} />
-                      <input className="input-std" placeholder="Receiver Mobile *" value={receiverPhone} onChange={(e) => setReceiverPhone(e.target.value)} />
-                      <input className="input-std" type="number" min="1" max="50" placeholder="Weight (kg)" value={parcelWeight} onChange={(e) => setParcelWeight(e.target.value)} />
-                      <select className="input-std" value={parcelPayer} onChange={(e) => setParcelPayer(e.target.value)}>
-                        <option value="sender">Sender Pays</option>
-                        <option value="receiver">Receiver Pays</option>
-                      </select>
-                    </div>
-                    <input className="input-std" style={{ marginTop: 8 }} placeholder="Packet Note (e.g. Clothes / Documents)" value={parcelDesc} onChange={(e) => setParcelDesc(e.target.value)} />
-                    <label style={{ display: 'flex', alignItems: 'center', gap: 6, marginTop: 8, fontWeight: 700 }}>
-                      <input type="checkbox" checked={parcelSafeAck} onChange={(e) => setParcelSafeAck(e.target.checked)} />
-                      Confirm parcel contains NO illegal, cash, or hazardous items.
-                    </label>
-                  </div>
-                )}
-
-                {dropCoords && distanceKm > 80 && (
-                  <p style={{ fontSize: 12, fontWeight: 800, color: '#b45309', marginBottom: 8 }}>
-                    Warning: Selected Drop is {distanceKm} km away! Double-check you picked the right town/village before booking.
-                  </p>
-                )}
-
-                {activeRegionBan && (
-                  <div
-                    style={{
-                      display: 'flex',
-                      alignItems: 'center',
-                      gap: 10,
-                      background: '#fef2f2',
-                      border: '1px solid #dc2626',
-                      borderRadius: 12,
-                      padding: '10px 12px',
-                      marginBottom: 10,
-                      color: '#991b1b',
-                      fontSize: 12,
-                      fontWeight: 800,
-                    }}
-                  >
-                    <AlertTriangle size={18} color="#dc2626" style={{ flexShrink: 0 }} />
-                    <span>Service Restricted in Area: {activeRegionBan}</span>
-                  </div>
-                )}
-
-                {dropCoords && !isServiceAvailableNearby && !activeRegionBan && (
-                  <div
-                    style={{
-                      display: 'flex',
-                      alignItems: 'center',
-                      gap: 10,
-                      background: '#fef2f2',
-                      border: '1px solid #fecaca',
-                      borderRadius: 12,
-                      padding: '10px 12px',
-                      marginBottom: 10,
-                      color: '#991b1b',
-                      fontSize: 12,
-                      fontWeight: 700,
-                    }}
-                  >
-                    <AlertTriangle size={18} color="#dc2626" style={{ flexShrink: 0 }} />
-                    <span>Service unavailable — 0 free Captains near this pickup location right now.</span>
-                  </div>
-                )}
-
-                {statusMsg && (
-                  <p style={{ fontSize: 13, fontWeight: 700, color: '#dc2626', marginBottom: 8 }}>{statusMsg}</p>
-                )}
-
-                <button
-                  type="button"
-                  className="btn-yellow-block"
-                  onClick={handleBookRideClick}
-                  style={
-                    dropCoords && !isServiceAvailableNearby
-                      ? { background: '#e2e8f0', color: '#475569' }
-                      : undefined
-                  }
-                >
-                  {dropCoords
-                    ? !isServiceAvailableNearby
-                      ? 'Service unavailable for this route'
-                      : `Book ${bookingType === 'parcel' ? 'Parcel' : 'Ride'} (${distanceKm} km • ₹${estimateFare(vehicleCat)} • ${settings.surge_enabled ? 'Peak Surge' : 'Zero Surge'})`
-                    : `Book ${bookingType === 'parcel' ? 'Parcel' : 'Ride'}`}
-                </button>
-              </div>
-            )}
-          </div>
-
-          <WebLiveMap
-            pickupCoords={pickupCoords}
-            dropCoords={dropCoords}
-            pickupLabel={pickupQuery}
-            dropLabel={dropQuery}
-            freeCaptains={freeCaptains}
-            activeRide={activeRide}
-            distanceKm={distanceKm}
-            onPickMapPoint={handlePickMapPoint}
-          />
-        </div>
+              )}
+            </div>
+          );
+        })()}
       </section>
 
       {/* Our Services Section (Rapido Screenshot 2 Style + Parcel) */}
@@ -1675,12 +2393,14 @@ export default function App() {
         onSelectVehicle={(key) => {
           setBookingType('ride');
           setVehicleCat(key);
-          window.scrollTo({ top: 0, behavior: 'smooth' });
+          setWebStep('book');
+          document.getElementById('hero-booking')?.scrollIntoView({ behavior: 'smooth' });
         }}
         onSelectParcel={() => {
           setBookingType('parcel');
-          setVehicleCat((prev) => (['cab', 'cab_non_ac', 'cab_suv'].includes(prev) ? 'bike' : prev));
-          window.scrollTo({ top: 0, behavior: 'smooth' });
+          setParcelVehCat('bike');
+          setWebStep('book');
+          document.getElementById('hero-booking')?.scrollIntoView({ behavior: 'smooth' });
         }}
         estimateFare={estimateFare}
         countNearbyFreeCaptains={countNearbyFreeCaptains}
@@ -1708,29 +2428,6 @@ export default function App() {
         }}
         onScrollBook={() => window.scrollTo({ top: 0, behavior: 'smooth' })}
       />
-
-      {/* Service Unavailable Modal (Rapido-Exact UX) */}
-      {serviceUnavailableOpen && (
-        <div className="modal-backdrop" onClick={() => setServiceUnavailableOpen(false)}>
-          <div className="modal-card" style={{ maxWidth: 400, textAlign: 'center' }} onClick={(e) => e.stopPropagation()}>
-            <div style={{ display: 'flex', justifyContent: 'center', marginBottom: 12 }}>
-              <AlertTriangle size={40} color="#ea580c" />
-            </div>
-            <h3 style={{ fontSize: 20, fontWeight: 900, marginBottom: 8 }}>Service unavailable</h3>
-            <p style={{ fontSize: 14, color: '#475569', lineHeight: 1.5, marginBottom: 20 }}>
-              Fare could not be calculated as no services are found for this route or location.
-            </p>
-            <button
-              type="button"
-              className="btn-yellow-block"
-              style={{ maxWidth: 160, margin: '0 auto', padding: '12px 24px', borderRadius: 10 }}
-              onClick={() => setServiceUnavailableOpen(false)}
-            >
-              Got it!
-            </button>
-          </div>
-        </div>
-      )}
 
       {/* Customer Feedback Modal */}
       {feedbackModalOpen && (
@@ -1891,7 +2588,7 @@ export default function App() {
           <div className="modal-card" onClick={(e) => e.stopPropagation()}>
             <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 12 }}>
               <h3 style={{ fontSize: 20, fontWeight: 900 }}>
-                {googleUser && needsGooglePhone ? 'Verify Mobile via OTP' : 'Sign in to GoTurant'}
+                {googleUser && needsGooglePhone ? 'Complete Mobile Verification' : 'Sign in to GoTurant'}
               </h3>
               <button
                 onClick={() => setAuthModalOpen(false)}
@@ -2060,7 +2757,7 @@ export default function App() {
                       style={{ width: '100%', marginTop: 14, padding: 13 }}
                     >
                       <ShieldCheck size={16} style={{ verticalAlign: 'middle', marginRight: 6 }} />
-                      {googleSigningIn ? 'Sending OTP...' : 'Send 6-Digit OTP'}
+                      {googleSigningIn ? 'Checking...' : 'Verify & Continue'}
                     </button>
                   </>
                 ) : (
