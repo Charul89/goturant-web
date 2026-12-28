@@ -573,7 +573,7 @@ export default function App() {
     if (!isVehicleDistanceAllowed(vehicleCat)) {
       const rule = pricing.find((p) => p.vehicle_category === vehicleCat);
       setStatusMsg(
-        `Trip distance (${distanceKm} km) exceeds max limit (${rule?.max_trip_distance_km || 50} km) for ${vehicleCat.replace('_', '-')}. Please choose Mini Cab for long outstation trips.`
+        `Trip distance (${distanceKm} km) exceeds max limit (${rule?.max_trip_distance_km || 50} km) for ${vehicleCat.replace('_', '-')}. Please choose Cab AC or Cab SUV for longer trips.`
       );
       return;
     }
