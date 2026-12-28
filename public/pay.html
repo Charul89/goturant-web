@@ -102,11 +102,10 @@
         const statusEl = document.getElementById('statusMsg');
         const errEl = document.getElementById('errMsg');
         const btn = document.getElementById('payBtn');
-        btn.style.display = 'none';
         if (doneStatus === 'success' || doneStatus === 'paid') {
           heading.textContent = 'Payment Successful!';
           heading.style.color = '#16a34a';
-          statusEl.textContent = 'Order ' + (doneRef || '') + ' verified. Return to your GoTurant app and tap Verify Payment / Refresh.';
+          statusEl.textContent = 'Order ' + (doneRef || '') + ' verified. Return to your GoTurant app or tap below to go to Website.';
           errEl.textContent = '';
         } else {
           heading.textContent = 'Payment Not Completed';
@@ -114,6 +113,11 @@
           statusEl.textContent = 'Return to the GoTurant app to retry payment or pay via Cash.';
           errEl.textContent = 'Status: ' + (doneStatus || 'cancelled');
         }
+        btn.textContent = 'Return to GoTurant Website';
+        btn.style.display = 'block';
+        btn.onclick = function () {
+          window.location.href = 'https://goturantbike.dpdns.org/?payment_done=1&order_ref=' + encodeURIComponent(doneRef) + '&status=' + encodeURIComponent(doneStatus || 'pending');
+        };
       }
 
       function submitPayUForm() {

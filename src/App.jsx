@@ -1,6 +1,7 @@
 import React, { useCallback, useEffect, useState } from 'react';
 import {
   AlertTriangle,
+  CheckCircle2,
   Clock,
   Crosshair,
   LogOut,
@@ -9,6 +10,9 @@ import {
   MessageSquareHeart,
   Package,
   Phone,
+  Plus,
+  RefreshCw,
+  ShieldCheck,
   Smartphone,
   Star,
   Target,
@@ -18,6 +22,7 @@ import {
 import { createWebSupabase } from './supabaseClient';
 import { LegalModal } from './components/LegalModal';
 import { WhatWeOfferSection } from './components/WhatWeOfferSection';
+import { WebLiveMap } from './components/WebLiveMap';
 import {
   BlackFooter,
   DownloadNowSection,
@@ -58,9 +63,12 @@ export default function App() {
   const [freeCaptains, setFreeCaptains] = useState([]);
   const [serviceRegions, setServiceRegions] = useState([]);
 
-  // Auth & Profile (Google Sign-In + Mobile Linking)
+  // Auth & Profile (Google Sign-In + Mandatory OTP Verification)
   const [phoneInput, setPhoneInput] = useState('');
   const [fullNameInput, setFullNameInput] = useState('');
+  const [otpChannel, setOtpChannel] = useState('whatsapp'); // 'whatsapp' | 'sms'
+  const [otpSent, setOtpSent] = useState(false);
+  const [otpCode, setOtpCode] = useState('');
   const [googleUser, setGoogleUser] = useState(null);
   const [needsGooglePhone, setNeedsGooglePhone] = useState(false);
   const [googleSigningIn, setGoogleSigningIn] = useState(false);
@@ -69,6 +77,10 @@ export default function App() {
     return (p.get('ref') || localStorage.getItem('goturant_ref') || '').toUpperCase();
   });
   const [profile, setProfile] = useState(null);
+  const [walletModalOpen, setWalletModalOpen] = useState(false);
+  const [walletAmount, setWalletAmount] = useState('100');
+  const [paymentBusy, setPaymentBusy] = useState(false);
+  const [paymentBanner, setPaymentBanner] = useState(null); // { ok: bool, text: string } | null
 
   // Booking State (Shown upfront Rapido-style!)
   const [pickupQuery, setPickupQuery] = useState('Detecting GPS Pickup...');
@@ -148,15 +160,20 @@ export default function App() {
 
   const loadPublicData = useCallback(async () => {
     if (!supabase) return;
+    try {
+      await supabase.rpc('cleanup_stale_free_captains');
+    } catch (_) {}
+    const cutoffIso = new Date(Date.now() - 5 * 60 * 1000).toISOString();
     const [setRes, priceRes, placeRes, capRes, regRes, cityPriceRes] = await Promise.all([
       supabase.from('app_settings').select('*').eq('id', 1).maybeSingle(),
       supabase.from('pricing_rules').select('*'),
       supabase.from('local_places').select('*'),
       supabase
         .from('captains')
-        .select('id, vehicle_category, allow_lower_cab_tiers, current_lat, current_lng')
+        .select('id, vehicle_category, allow_lower_cab_tiers, current_lat, current_lng, last_online_at')
         .eq('kyc_status', 'approved')
-        .eq('duty_status', 'free'),
+        .eq('duty_status', 'free')
+        .gte('last_online_at', cutoffIso),
       supabase.from('service_regions').select('*').eq('active', true),
       supabase.from('city_pricing_rules').select('*').eq('is_active', true),
     ]);
@@ -166,27 +183,24 @@ export default function App() {
     if (capRes.data) setFreeCaptains(capRes.data);
     if (regRes?.data) setServiceRegions(regRes.data);
     if (cityPriceRes?.data) setCityPricing(cityPriceRes.data);
+  }, [supabase]);
 
-    const savedPhone = localStorage.getItem('goturant_web_phone');
-    if (savedPhone && !profile) {
-      const { data: prof } = await supabase
-        .from('profiles')
-        .select('*')
-        .eq('phone', savedPhone)
-        .maybeSingle();
-      if (prof) {
-        setProfile(prof);
-        if (prof.cod_blocked) setPayMethod('upi');
-      }
+  const refreshProfile = useCallback(async (profileId) => {
+    if (!supabase || !profileId) return null;
+    const { data } = await supabase.from('profiles').select('*').eq('id', profileId).maybeSingle();
+    if (data) {
+      setProfile(data);
+      if (data.cod_blocked) setPayMethod('upi');
     }
-  }, [supabase, profile]);
+    return data || null;
+  }, [supabase]);
 
   const refreshActiveRide = useCallback(async () => {
     if (!supabase || !profile) return;
     const { data } = await supabase
       .from('rides')
       .select(
-        '*, captains:captain_id(captain_code, vehicle_number, vehicle_model, profiles:profile_id(full_name, phone))'
+        '*, captains:captain_id(captain_code, vehicle_number, vehicle_model, current_lat, current_lng, profiles:profile_id(full_name, phone))'
       )
       .eq('passenger_id', profile.id)
       .in('status', ['searching', 'accepted', 'arriving', 'started'])
@@ -195,8 +209,89 @@ export default function App() {
     setActiveRide(data?.[0] || null);
   }, [supabase, profile]);
 
+  const verifyWebPaymentOrder = useCallback(async (orderRef, rideId) => {
+    if (!supabase) return false;
+    const ref = String(orderRef || localStorage.getItem('goturant_web_pending_order') || '').trim();
+    if (!ref && !rideId) return false;
+    setPaymentBusy(true);
+    try {
+      const res = await supabase.functions.invoke('verify-payment-order', {
+        body: {
+          ...(ref ? { order_ref: ref } : {}),
+          ...(rideId ? { ride_id: rideId } : {}),
+        },
+      });
+      const paid = res?.data?.paid === true;
+      if (paid) {
+        localStorage.removeItem('goturant_web_pending_order');
+        if (profile?.id) await refreshProfile(profile.id);
+        await refreshActiveRide();
+        setPaymentBanner({
+          ok: true,
+          text: `Online payment verified (${ref || 'Order'})! Your Wallet & Ride status are updated.`,
+        });
+      } else {
+        setPaymentBanner({
+          ok: false,
+          text: `Payment ${ref || ''} is not marked paid yet (${res?.data?.status || 'pending'}). If paid, tap Verify Status.`,
+        });
+      }
+      return paid;
+    } catch (_) {
+      return false;
+    } finally {
+      setPaymentBusy(false);
+    }
+  }, [supabase, profile?.id, refreshProfile, refreshActiveRide]);
+
+  const launchWebPayment = useCallback(async ({ amount, purpose, rideId }) => {
+    if (!supabase || !profile) {
+      setAuthModalOpen(true);
+      return;
+    }
+    const cleanAmt = Math.round(Number(amount || 0));
+    if (cleanAmt < 1 || cleanAmt > 25000) {
+      setStatusMsg('Please choose a valid amount (₹1 – ₹25,000).');
+      return;
+    }
+    setPaymentBusy(true);
+    setStatusMsg('');
+    try {
+      const res = await supabase.functions.invoke('create-payment-order', {
+        body: {
+          purpose,
+          amount: cleanAmt,
+          profile_id: profile.id,
+          ride_id: rideId || null,
+          customer_name: profile.full_name || 'GoTurant User',
+          customer_phone: profile.phone || '',
+          customer_email: profile.email || googleUser?.email || 'support@goturant.dpdns.org',
+          source: 'web',
+        },
+      });
+      if (res?.data?.ok && res.data.payment_url) {
+        if (res.data.order_ref) {
+          localStorage.setItem('goturant_web_pending_order', res.data.order_ref);
+        }
+        window.location.href = res.data.payment_url;
+        return;
+      }
+      const errMsg = res?.data?.error || 'Online payment is temporarily unavailable. Please try again or pay via Cash.';
+      setStatusMsg(errMsg);
+      setPaymentBanner({ ok: false, text: errMsg });
+    } catch (_) {
+      const errMsg = 'Unable to open online payment right now. Please try again.';
+      setStatusMsg(errMsg);
+      setPaymentBanner({ ok: false, text: errMsg });
+    } finally {
+      setPaymentBusy(false);
+    }
+  }, [supabase, profile, googleUser?.email]);
+
   useEffect(() => {
     loadPublicData();
+    const timer = setInterval(loadPublicData, 15000);
+    return () => clearInterval(timer);
   }, [loadPublicData]);
 
   const friendlyAuthError = useCallback((raw) => {
@@ -231,13 +326,16 @@ export default function App() {
         .limit(1)
         .maybeSingle();
 
-      if (existing) {
-        localStorage.setItem('goturant_web_phone', existing.phone);
+      if (existing && String(existing.phone || '').trim().length >= 10) {
         setProfile(existing);
+        if (existing.cod_blocked) setPayMethod('upi');
         setNeedsGooglePhone(false);
         setAuthModalOpen(false);
+        setOtpSent(false);
+        setOtpCode('');
         setStatusMsg('');
       } else {
+        setProfile(null);
         setNeedsGooglePhone(true);
         setAuthModalOpen(true);
       }
@@ -255,10 +353,28 @@ export default function App() {
       window.history.replaceState({}, document.title, window.location.pathname);
     }
 
+    const payDone = params.get('payment_done') === '1';
+    const doneRef = params.get('order_ref') || '';
+    const doneStatus = params.get('status') || '';
+    if (payDone) {
+      window.history.replaceState({}, document.title, window.location.pathname);
+      if (doneRef) {
+        localStorage.setItem('goturant_web_pending_order', doneRef);
+        verifyWebPaymentOrder(doneRef);
+      } else {
+        setPaymentBanner({
+          ok: doneStatus === 'success' || doneStatus === 'paid',
+          text: doneStatus === 'success' ? 'Payment completed! Checking order...' : 'Payment was cancelled or pending.',
+        });
+      }
+    }
+
     if (!supabase) return undefined;
     supabase.auth.getSession().then(({ data: { session } }) => {
       if (session?.user) {
         syncGoogleUser(session.user);
+      } else {
+        localStorage.removeItem('goturant_web_phone');
       }
     });
     const {
@@ -266,10 +382,20 @@ export default function App() {
     } = supabase.auth.onAuthStateChange((_event, session) => {
       if (session?.user) {
         syncGoogleUser(session.user);
+      } else {
+        setProfile(null);
+        setGoogleUser(null);
       }
     });
     return () => subscription.unsubscribe();
-  }, [supabase, syncGoogleUser, friendlyAuthError]);
+  }, [supabase, syncGoogleUser, friendlyAuthError, verifyWebPaymentOrder]);
+
+  useEffect(() => {
+    const pendingRef = localStorage.getItem('goturant_web_pending_order');
+    if (profile?.id && pendingRef) {
+      verifyWebPaymentOrder(pendingRef);
+    }
+  }, [profile?.id, verifyWebPaymentOrder]);
 
   useEffect(() => {
     if (!supabase || !profile) return;
@@ -657,8 +783,17 @@ export default function App() {
           await supabase.rpc('dispatch_assign_next_captain', { p_ride_id: inserted.id });
         } catch (_) {}
       }
-      setStatusMsg(`${bookingType === 'parcel' ? 'Parcel' : 'Ride'} requested! Matching nearest GoTurant Captain...`);
-      refreshActiveRide();
+      await refreshActiveRide();
+      if (payMethod === 'upi' && inserted?.id) {
+        setStatusMsg('Ride booked! Opening secure online payment checkout...');
+        await launchWebPayment({
+          amount: fare,
+          purpose: bookingType === 'parcel' ? 'parcel_payment' : 'ride_payment',
+          rideId: inserted.id,
+        });
+      } else {
+        setStatusMsg(`${bookingType === 'parcel' ? 'Parcel' : 'Ride'} requested! Matching nearest GoTurant Captain...`);
+      }
     }
   };
 
@@ -671,6 +806,9 @@ export default function App() {
         provider: 'google',
         options: {
           redirectTo: window.location.origin,
+          queryParams: {
+            prompt: 'select_account',
+          },
         },
       });
       if (error) {
@@ -689,10 +827,60 @@ export default function App() {
         await supabase.auth.signOut();
       } catch (_) {}
     }
+    localStorage.removeItem('goturant_web_phone');
     setGoogleUser(null);
     setNeedsGooglePhone(false);
     setPhoneInput('');
+    setOtpSent(false);
+    setOtpCode('');
     setStatusMsg('');
+  };
+
+  const handleSendPhoneOtp = async (e) => {
+    e.preventDefault();
+    if (!supabase || !googleUser?.email) return setStatusMsg('Please sign in with Google first.');
+    const cleanName = fullNameInput.trim() || googleUser.name || '';
+    if (cleanName.length < 2) return setStatusMsg('Please enter your Full Name.');
+    const digits = phoneInput.replace(/\D/g, '');
+    if (digits.length !== 10) return setStatusMsg('Enter a valid 10-digit mobile number.');
+    const formatted = `+91${digits}`;
+
+    setGoogleSigningIn(true);
+    setStatusMsg('');
+    try {
+      const { data: chk, error: chkErr } = await supabase.rpc('check_phone_registration', {
+        p_phone: formatted,
+        p_email: googleUser.email,
+      });
+      if (chkErr) {
+        setStatusMsg('Could not check mobile registration. Please try again.');
+        return;
+      }
+      if (chk?.exists && chk?.has_email && !chk?.same_email) {
+        setStatusMsg(
+          'This mobile number is already registered with another Google account. Use a different mobile number or switch Google account.'
+        );
+        return;
+      }
+
+      const res = await supabase.functions.invoke('send-otp', {
+        body: { phone: formatted, channel: otpChannel },
+      });
+      const resData = res?.data || {};
+      if (res.error || resData.ok === false) {
+        const rawErr = String(resData.error || res.error?.message || '').trim();
+        setStatusMsg(
+          rawErr ||
+            'Mobile OTP service is currently paused on server. Enable WhatsApp or Fast2SMS OTP in Admin Settings before registering a new Web mobile number.'
+        );
+        return;
+      }
+      setOtpSent(true);
+      setOtpCode('');
+      setStatusMsg(`6-digit OTP sent via ${otpChannel === 'whatsapp' ? 'WhatsApp' : 'SMS'} to ${formatted}.`);
+    } finally {
+      setGoogleSigningIn(false);
+    }
   };
 
   const handleCompleteGooglePhone = async (e) => {
@@ -700,6 +888,9 @@ export default function App() {
     if (!supabase || !googleUser?.email) return setStatusMsg('Please sign in with Google first.');
     const digits = phoneInput.replace(/\D/g, '');
     if (digits.length !== 10) return setStatusMsg('Enter a valid 10-digit mobile number.');
+    if (!otpSent || otpCode.trim().length !== 6) {
+      return setStatusMsg('Please request and enter the 6-digit OTP first.');
+    }
     const formatted = `+91${digits}`;
     const cleanName = fullNameInput.trim() || googleUser.name || '';
     const cleanRef = refInput.trim().toUpperCase();
@@ -707,6 +898,14 @@ export default function App() {
     setGoogleSigningIn(true);
     setStatusMsg('');
     try {
+      const vRes = await supabase.functions.invoke('verify-otp', {
+        body: { phone: formatted, code: otpCode.trim() },
+      });
+      if (vRes.error || vRes?.data?.ok !== true) {
+        setStatusMsg(vRes?.data?.error || 'Invalid or expired 6-digit OTP. Please try again.');
+        return;
+      }
+
       const { data: existing, error: fetchErr } = await supabase
         .from('profiles')
         .select('*')
@@ -714,7 +913,7 @@ export default function App() {
         .maybeSingle();
 
       if (fetchErr) {
-        setStatusMsg('Could not verify your mobile number. Please try again.');
+        setStatusMsg('Could not verify your mobile profile. Please try again.');
         return;
       }
 
@@ -723,15 +922,15 @@ export default function App() {
         const existingEmail = String(existing.email || '').trim().toLowerCase();
         if (existingEmail && existingEmail !== googleUser.email) {
           setStatusMsg(
-            'This mobile number is already linked to another Google account. Please enter a different mobile number or sign in with that Google account.'
+            'This mobile number is already linked to another Google account. Please switch your Google account.'
           );
           return;
         }
         const patch = { email: googleUser.email };
         if (!String(existing.full_name || '').trim() && cleanName) {
           patch.full_name = cleanName;
-          patch.onboarding_stage = 'profile_done';
         }
+        patch.onboarding_stage = 'profile_done';
         const { data: updated, error: updErr } = await supabase
           .from('profiles')
           .update(patch)
@@ -754,7 +953,7 @@ export default function App() {
             role: 'passenger',
             referral_code: code,
             referred_by_code: cleanRef,
-            onboarding_stage: cleanName ? 'profile_done' : 'started',
+            onboarding_stage: 'profile_done',
           })
           .select()
           .single();
@@ -765,11 +964,13 @@ export default function App() {
         prof = inserted;
       }
 
-      localStorage.setItem('goturant_web_phone', prof.phone);
       setProfile(prof);
+      if (prof.cod_blocked) setPayMethod('upi');
       setNeedsGooglePhone(false);
+      setOtpSent(false);
+      setOtpCode('');
       setAuthModalOpen(false);
-      setStatusMsg('Signed in! Tap Book Ride to confirm your trip.');
+      setStatusMsg('OTP verified & signed in! Tap Book Ride to confirm.');
     } finally {
       setGoogleSigningIn(false);
     }
@@ -807,6 +1008,28 @@ export default function App() {
     refreshActiveRide();
   };
 
+  const handlePickMapPoint = useCallback(async (mode, coords) => {
+    let label = `${coords.lat.toFixed(4)}, ${coords.lng.toFixed(4)}`;
+    try {
+      const r = await fetch(
+        `https://nominatim.openstreetmap.org/reverse?lat=${coords.lat}&lon=${coords.lng}&format=json`
+      );
+      const d = await r.json();
+      if (d?.display_name) {
+        label = d.display_name.split(',').slice(0, 3).join(', ').trim();
+      }
+    } catch (_) {}
+    if (mode === 'pickup') {
+      setPickupCoords(coords);
+      setPickupQuery(label);
+      setPickupSuggestions([]);
+    } else {
+      setDropCoords(coords);
+      setDropQuery(label);
+      setDropSuggestions([]);
+    }
+  }, []);
+
   const handleWebLogout = async () => {
     if (!window.confirm('Logout of GoTurant Web?')) return;
     if (supabase) {
@@ -815,9 +1038,12 @@ export default function App() {
       } catch (_) {}
     }
     localStorage.removeItem('goturant_web_phone');
+    localStorage.removeItem('goturant_web_pending_order');
     setProfile(null);
     setGoogleUser(null);
     setNeedsGooglePhone(false);
+    setOtpSent(false);
+    setOtpCode('');
     setActiveRide(null);
   };
 
@@ -986,10 +1212,29 @@ export default function App() {
                 GOTURANT • FAST LOCAL RIDES
               </span>
               {profile ? (
-                <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
-                  <span style={{ fontSize: 12, fontWeight: 800, color: '#16a34a' }}>
-                    <Wallet size={12} style={{ verticalAlign: 'middle' }} /> ₹{profile.wallet_balance || 0}
-                  </span>
+                <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setStatusMsg('');
+                      setWalletModalOpen(true);
+                    }}
+                    style={{
+                      display: 'inline-flex',
+                      alignItems: 'center',
+                      gap: 5,
+                      background: '#dcfce7',
+                      color: '#166534',
+                      border: '1px solid #86efac',
+                      borderRadius: 999,
+                      padding: '4px 10px',
+                      fontSize: 12,
+                      fontWeight: 800,
+                      cursor: 'pointer',
+                    }}
+                  >
+                    <Wallet size={12} /> ₹{profile.wallet_balance || 0} <Plus size={12} />
+                  </button>
                   <button
                     onClick={handleWebLogout}
                     style={{ background: 'none', border: 'none', color: '#dc2626', fontWeight: 700, fontSize: 12, cursor: 'pointer' }}
@@ -1006,6 +1251,37 @@ export default function App() {
                 </button>
               )}
             </div>
+
+            {paymentBanner && (
+              <div
+                style={{
+                  display: 'flex',
+                  alignItems: 'center',
+                  justifyContent: 'space-between',
+                  gap: 10,
+                  padding: '10px 12px',
+                  borderRadius: 12,
+                  marginBottom: 12,
+                  fontSize: 12.5,
+                  fontWeight: 800,
+                  background: paymentBanner.ok ? '#dcfce7' : '#fef3c7',
+                  color: paymentBanner.ok ? '#166534' : '#92400e',
+                  border: `1px solid ${paymentBanner.ok ? '#16a34a' : '#f59e0b'}`,
+                }}
+              >
+                <span style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
+                  {paymentBanner.ok ? <CheckCircle2 size={16} /> : <AlertTriangle size={16} />}
+                  {paymentBanner.text}
+                </span>
+                <button
+                  type="button"
+                  onClick={() => setPaymentBanner(null)}
+                  style={{ background: 'none', border: 'none', cursor: 'pointer', color: 'inherit' }}
+                >
+                  <X size={15} />
+                </button>
+              </div>
+            )}
 
             <h1 className="hero-title">India&apos;s Fast Ride-hailing App</h1>
             <p className="hero-subtitle">Quick, Affordable rides at your doorstep</p>
@@ -1039,30 +1315,49 @@ export default function App() {
                     </a>
                   </div>
                 )}
-                {activeRide.payment_method === 'upi' && activeRide.payment_status !== 'paid' && (
-                  <button
-                    type="button"
-                    onClick={async () => {
-                      const res = await supabase.functions.invoke('create-payment-order', {
-                        body: {
-                          purpose: activeRide.booking_type === 'parcel' ? 'parcel_payment' : 'ride_payment',
-                          amount: activeRide.final_fare,
-                          profile_id: profile?.id,
-                          ride_id: activeRide.id,
-                          customer_name: profile?.full_name || 'Passenger',
-                          customer_phone: profile?.phone || '',
-                        },
-                      });
-                      if (res?.data?.ok && res.data.payment_url) {
-                        window.open(res.data.payment_url, '_blank', 'noopener');
-                      } else {
-                        setStatusMsg(res?.data?.error || 'Online gateway not active yet — pay Cash to Captain.');
-                      }
+                {activeRide.payment_method === 'upi' && activeRide.payment_status === 'paid' && (
+                  <div
+                    style={{
+                      marginTop: 10,
+                      padding: 10,
+                      borderRadius: 12,
+                      background: '#dcfce7',
+                      color: '#166534',
+                      fontWeight: 800,
+                      fontSize: 13,
+                      textAlign: 'center',
                     }}
-                    style={{ marginTop: 10, width: '100%', padding: 11, borderRadius: 12, border: 'none', background: '#16a34a', color: '#fff', fontWeight: 800, cursor: 'pointer' }}
                   >
-                    Pay Online (₹{activeRide.final_fare}) via Verified Gateway
-                  </button>
+                    <CheckCircle2 size={15} style={{ verticalAlign: 'middle', marginRight: 6 }} />
+                    Paid Online Verified (₹{activeRide.final_fare})
+                  </div>
+                )}
+                {activeRide.payment_method === 'upi' && activeRide.payment_status !== 'paid' && (
+                  <div style={{ display: 'flex', gap: 8, marginTop: 10 }}>
+                    <button
+                      type="button"
+                      disabled={paymentBusy}
+                      onClick={() =>
+                        launchWebPayment({
+                          amount: activeRide.final_fare,
+                          purpose: activeRide.booking_type === 'parcel' ? 'parcel_payment' : 'ride_payment',
+                          rideId: activeRide.id,
+                        })
+                      }
+                      style={{ flex: 2, padding: 11, borderRadius: 12, border: 'none', background: '#16a34a', color: '#fff', fontWeight: 800, cursor: 'pointer' }}
+                    >
+                      {paymentBusy ? 'Opening Checkout...' : `Pay Online (₹${activeRide.final_fare})`}
+                    </button>
+                    <button
+                      type="button"
+                      disabled={paymentBusy}
+                      onClick={() => verifyWebPaymentOrder('', activeRide.id)}
+                      style={{ flex: 1, padding: 11, borderRadius: 12, border: '1px solid #cbd5e1', background: '#fff', color: '#111827', fontWeight: 800, cursor: 'pointer', fontSize: 12 }}
+                    >
+                      <RefreshCw size={12} style={{ verticalAlign: 'middle', marginRight: 4 }} />
+                      Verify
+                    </button>
+                  </div>
                 )}
                 {activeRide.status !== 'started' && (
                   <button
@@ -1362,9 +1657,16 @@ export default function App() {
             )}
           </div>
 
-          <div className="hero-curved-art">
-            <img src="./images/hero_trio.jpg" alt="GoTurant Bike, Auto & Cab Fleet" />
-          </div>
+          <WebLiveMap
+            pickupCoords={pickupCoords}
+            dropCoords={dropCoords}
+            pickupLabel={pickupQuery}
+            dropLabel={dropQuery}
+            freeCaptains={freeCaptains}
+            activeRide={activeRide}
+            distanceKm={distanceKm}
+            onPickMapPoint={handlePickMapPoint}
+          />
         </div>
       </section>
 
@@ -1511,13 +1813,85 @@ export default function App() {
         </div>
       )}
 
-      {/* Google Sign-In + Mobile Linking Modal */}
+      {/* Wallet Add Money Modal */}
+      {walletModalOpen && profile && (
+        <div className="modal-backdrop" onClick={() => setWalletModalOpen(false)}>
+          <div className="modal-card" style={{ maxWidth: 420 }} onClick={(e) => e.stopPropagation()}>
+            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 12 }}>
+              <h3 style={{ fontSize: 20, fontWeight: 900, display: 'flex', alignItems: 'center', gap: 8 }}>
+                <Wallet size={20} color="#16a34a" /> GoTurant Wallet
+              </h3>
+              <button
+                onClick={() => setWalletModalOpen(false)}
+                style={{ background: '#f1f5f9', border: 'none', borderRadius: 99, padding: 6, cursor: 'pointer' }}
+              >
+                <X size={18} />
+              </button>
+            </div>
+            <div style={{ background: '#111827', color: '#fff', borderRadius: 16, padding: 16, marginBottom: 14 }}>
+              <div style={{ fontSize: 12, color: '#9ca3af', fontWeight: 700 }}>Available Wallet Balance</div>
+              <div style={{ fontSize: 30, fontWeight: 900, color: '#ffca20' }}>₹{profile.wallet_balance || 0}</div>
+            </div>
+            <label style={{ fontSize: 12, fontWeight: 700, display: 'block', marginBottom: 6 }}>
+              Quick Add Money via Online Gateway (UPI / Cards)
+            </label>
+            <div style={{ display: 'flex', gap: 8, marginBottom: 10 }}>
+              {[50, 100, 200, 500].map((amt) => (
+                <button
+                  key={amt}
+                  type="button"
+                  onClick={() => setWalletAmount(String(amt))}
+                  style={{
+                    flex: 1,
+                    padding: '8px 6px',
+                    borderRadius: 10,
+                    border: Number(walletAmount) === amt ? '2px solid #111827' : '1px solid #cbd5e1',
+                    background: Number(walletAmount) === amt ? '#fef9c3' : '#fff',
+                    fontWeight: 800,
+                    cursor: 'pointer',
+                  }}
+                >
+                  ₹{amt}
+                </button>
+              ))}
+            </div>
+            <input
+              type="number"
+              min="10"
+              max="10000"
+              className="input-std"
+              placeholder="Enter amount (₹10 – ₹10,000)"
+              value={walletAmount}
+              onChange={(e) => setWalletAmount(e.target.value)}
+            />
+            {statusMsg && (
+              <p style={{ fontSize: 12, color: '#dc2626', fontWeight: 700, marginTop: 8 }}>{statusMsg}</p>
+            )}
+            <button
+              type="button"
+              disabled={paymentBusy}
+              className="btn-yellow-block"
+              style={{ marginTop: 14, padding: 13 }}
+              onClick={() =>
+                launchWebPayment({
+                  amount: Number(walletAmount || 0),
+                  purpose: 'passenger_wallet_topup',
+                })
+              }
+            >
+              {paymentBusy ? 'Connecting to Payment Gateway...' : `Add ₹${Number(walletAmount || 0)} to Wallet`}
+            </button>
+          </div>
+        </div>
+      )}
+
+      {/* Google Sign-In + Mandatory Phone OTP Modal */}
       {authModalOpen && (
         <div className="modal-backdrop" onClick={() => setAuthModalOpen(false)}>
           <div className="modal-card" onClick={(e) => e.stopPropagation()}>
             <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 12 }}>
               <h3 style={{ fontSize: 20, fontWeight: 900 }}>
-                {googleUser && needsGooglePhone ? 'Add Mobile Number' : 'Sign in to GoTurant'}
+                {googleUser && needsGooglePhone ? 'Verify Mobile via OTP' : 'Sign in to GoTurant'}
               </h3>
               <button
                 onClick={() => setAuthModalOpen(false)}
@@ -1530,7 +1904,11 @@ export default function App() {
               <p
                 style={{
                   fontSize: 12,
-                  color: statusMsg.toLowerCase().includes('signed in') ? '#16a34a' : '#dc2626',
+                  color:
+                    statusMsg.toLowerCase().includes('signed in') ||
+                    statusMsg.toLowerCase().includes('otp sent')
+                      ? '#16a34a'
+                      : '#dc2626',
                   fontWeight: 700,
                   marginBottom: 10,
                 }}
@@ -1541,7 +1919,7 @@ export default function App() {
             {!(googleUser && needsGooglePhone) ? (
               <div>
                 <p style={{ fontSize: 13, color: '#475569', marginBottom: 14, lineHeight: 1.5 }}>
-                  Sign in instantly with your Google account to book GoTurant rides and track your live Captain.
+                  Sign in with your Google account. New accounts require mobile OTP verification before booking.
                 </p>
                 <button
                   type="button"
@@ -1586,7 +1964,7 @@ export default function App() {
                 </button>
               </div>
             ) : (
-              <form onSubmit={handleCompleteGooglePhone}>
+              <form onSubmit={otpSent ? handleCompleteGooglePhone : handleSendPhoneOtp}>
                 <div
                   style={{
                     background: '#f8fafc',
@@ -1611,11 +1989,12 @@ export default function App() {
                     Switch
                   </button>
                 </div>
-                <label style={{ fontSize: 12, fontWeight: 700 }}>Full Name</label>
+                <label style={{ fontSize: 12, fontWeight: 700 }}>Full Name *</label>
                 <input
                   className="input-std"
-                  placeholder="Enter your name"
+                  placeholder="Enter your full name"
                   value={fullNameInput}
+                  disabled={otpSent}
                   onChange={(e) => setFullNameInput(e.target.value)}
                 />
                 <label style={{ fontSize: 12, fontWeight: 700, display: 'block', marginTop: 10 }}>
@@ -1626,25 +2005,97 @@ export default function App() {
                   maxLength={10}
                   placeholder="9876543210"
                   value={phoneInput}
+                  disabled={otpSent}
                   onChange={(e) => setPhoneInput(e.target.value)}
                 />
-                <label style={{ fontSize: 12, fontWeight: 700, display: 'block', marginTop: 10 }}>
-                  Referral Code (Optional)
-                </label>
-                <input
-                  className="input-std"
-                  placeholder="e.g. GT4512"
-                  value={refInput}
-                  onChange={(e) => setRefInput(e.target.value.toUpperCase())}
-                />
-                <button
-                  type="submit"
-                  disabled={googleSigningIn}
-                  className="btn-yellow-block"
-                  style={{ width: '100%', marginTop: 14, padding: 13 }}
-                >
-                  {googleSigningIn ? 'Saving...' : 'Save & Continue'}
-                </button>
+                {!otpSent ? (
+                  <>
+                    <div style={{ display: 'flex', gap: 8, marginTop: 10 }}>
+                      <button
+                        type="button"
+                        onClick={() => setOtpChannel('whatsapp')}
+                        style={{
+                          flex: 1,
+                          padding: '8px',
+                          borderRadius: 10,
+                          border: otpChannel === 'whatsapp' ? '2px solid #16a34a' : '1px solid #cbd5e1',
+                          background: otpChannel === 'whatsapp' ? '#dcfce7' : '#fff',
+                          fontWeight: 700,
+                          fontSize: 12,
+                          cursor: 'pointer',
+                        }}
+                      >
+                        WhatsApp OTP
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setOtpChannel('sms')}
+                        style={{
+                          flex: 1,
+                          padding: '8px',
+                          borderRadius: 10,
+                          border: otpChannel === 'sms' ? '2px solid #111827' : '1px solid #cbd5e1',
+                          background: otpChannel === 'sms' ? '#fef9c3' : '#fff',
+                          fontWeight: 700,
+                          fontSize: 12,
+                          cursor: 'pointer',
+                        }}
+                      >
+                        SMS OTP
+                      </button>
+                    </div>
+                    <label style={{ fontSize: 12, fontWeight: 700, display: 'block', marginTop: 10 }}>
+                      Referral Code (Optional)
+                    </label>
+                    <input
+                      className="input-std"
+                      placeholder="e.g. GT4512"
+                      value={refInput}
+                      onChange={(e) => setRefInput(e.target.value.toUpperCase())}
+                    />
+                    <button
+                      type="submit"
+                      disabled={googleSigningIn}
+                      className="btn-yellow-block"
+                      style={{ width: '100%', marginTop: 14, padding: 13 }}
+                    >
+                      <ShieldCheck size={16} style={{ verticalAlign: 'middle', marginRight: 6 }} />
+                      {googleSigningIn ? 'Sending OTP...' : 'Send 6-Digit OTP'}
+                    </button>
+                  </>
+                ) : (
+                  <>
+                    <label style={{ fontSize: 12, fontWeight: 700, display: 'block', marginTop: 10 }}>
+                      Enter 6-Digit OTP *
+                    </label>
+                    <input
+                      className="input-std"
+                      maxLength={6}
+                      placeholder="123456"
+                      value={otpCode}
+                      onChange={(e) => setOtpCode(e.target.value.replace(/\D/g, ''))}
+                    />
+                    <button
+                      type="submit"
+                      disabled={googleSigningIn}
+                      className="btn-yellow-block"
+                      style={{ width: '100%', marginTop: 14, padding: 13 }}
+                    >
+                      {googleSigningIn ? 'Verifying OTP...' : 'Verify OTP & Complete Login'}
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setOtpSent(false);
+                        setOtpCode('');
+                        setStatusMsg('');
+                      }}
+                      style={{ width: '100%', marginTop: 8, background: 'none', border: 'none', color: '#2563eb', fontWeight: 700, fontSize: 12, cursor: 'pointer' }}
+                    >
+                      Change Mobile Number
+                    </button>
+                  </>
+                )}
               </form>
             )}
           </div>
